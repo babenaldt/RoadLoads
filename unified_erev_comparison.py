@@ -29,6 +29,7 @@ from typing import List, Dict, Any, Optional
 
 from road_load_simulator import (
     VehicleParams,
+    SimulationResults,
     load_drive_cycle,
     calculate_road_load,
     simulate_erev,
@@ -37,7 +38,10 @@ from road_load_simulator import (
     GASOLINE_ENERGY_KWH_PER_GALLON,
     MPS_TO_MPH,
     AIR_DENSITY,
-    GRAVITY
+    electrical_power,
+    steady_state_power,
+    add_air_density_arguments,
+    air_density_from_arguments
 )
 from scipy.optimize import brentq
 
@@ -135,6 +139,7 @@ def preset_to_vehicle_params(preset: Dict[str, Any]) -> VehicleParams:
         frontal_area=preset['frontal_area'],
         drag_coefficient=preset['cd'],
         rolling_resistance=preset['crr'],
+        air_density=preset.get('air_density', AIR_DENSITY),
         vehicle_class=preset['vehicle_class'],
         drivetrain_efficiency=preset.get('drivetrain_efficiency', 0.9),
         regen_efficiency=preset['regen'],
@@ -265,6 +270,42 @@ class GeneratorSpeedResult:
 # =============================================================================
 # Simulation Runners
 # =============================================================================
+def find_min_starting_soc(
+    vehicle: VehicleParams,
+    cycle_file: str,
+    road_load: SimulationResults
+) -> float:
+    """
+    Lowest starting SOC that completes the cycle, to the nearest percent above.
+    
+    Returns the customer-visible percentage (0% = bottom of the usable window),
+    or -1 if the cycle can't be completed even from a full battery.
+    """
+    def completes(customer_soc: int) -> bool:
+        reserve = 100.0 - vehicle.usable_battery_pct
+        result = simulate_erev(
+            vehicle=vehicle,
+            cycle_filepath=cycle_file,
+            starting_soc=reserve + vehicle.usable_battery_pct * customer_soc / 100.0,
+            precomputed_results=road_load
+        )
+        return not result.cycle_failed
+    
+    if completes(0):
+        return 0.0
+    if not completes(100):
+        return -1.0
+    
+    fails, works = 0, 100
+    while works - fails > 1:
+        middle = (fails + works) // 2
+        if completes(middle):
+            works = middle
+        else:
+            fails = middle
+    return float(works)
+
+
 def run_single_cycle_simulation(
     vehicle: VehicleParams,
     vehicle_group: str,
@@ -282,7 +323,7 @@ def run_single_cycle_simulation(
     road_load = calculate_road_load(vehicle, cycle)
     
     # Peak and average power
-    power_kw = road_load.power / 1000.0
+    power_kw = electrical_power(vehicle, road_load.power) / 1000.0
     peak_power_kw = float(np.max(power_kw))
     avg_power_kw = float(np.mean(power_kw[power_kw > 0])) if np.any(power_kw > 0) else 0.0
     
@@ -301,30 +342,7 @@ def run_single_cycle_simulation(
         erev_result.fuel_used_gallons
     )
     
-    # Calculate minimum SOC required to complete cycle (customer-visible percentage)
-    if erev_result.cycle_failed:
-        min_soc_required = -1.0  # Flag for "cannot complete"
-    else:
-        # Calculate energy needed beyond what generator can provide
-        # Power demand in watts
-        power_demand_w = road_load.power
-        generator_capacity_w = vehicle.generator_power_kw * 1000.0
-        
-        # Calculate energy deficit (power beyond generator capacity)
-        power_deficit_w = np.maximum(0, power_demand_w - generator_capacity_w)
-        
-        # Integrate to get total energy deficit
-        # Account for drivetrain efficiency - battery must provide more than the wheel demand
-        dt = np.diff(np.array([p.time for p in cycle]), prepend=0)
-        energy_deficit_j = np.sum((power_deficit_w / vehicle.drivetrain_efficiency) * dt)
-        energy_deficit_kwh = energy_deficit_j / 3.6e6
-        
-        # Convert to percentage of usable battery capacity
-        usable_capacity_kwh = vehicle.battery_capacity * (vehicle.usable_battery_pct / 100.0)
-        if usable_capacity_kwh > 0:
-            min_soc_required = (energy_deficit_kwh / usable_capacity_kwh) * 100.0
-        else:
-            min_soc_required = 0.0
+    min_soc_required = find_min_starting_soc(vehicle, cycle_file, road_load)
     
     return CycleResult(
         vehicle_group=vehicle_group,
@@ -388,16 +406,9 @@ def calculate_max_generator_speed(
     """Calculate maximum steady-state speed on generator alone."""
     generator_power_w = generator_power_kw * 1000.0
     
-    def road_load_power(v_mps):
-        """Calculate road load power at given speed."""
-        p_aero = 0.5 * AIR_DENSITY * vehicle.drag_coefficient * vehicle.frontal_area * (v_mps ** 3)
-        p_rolling = vehicle.rolling_resistance * vehicle.mass * GRAVITY * v_mps
-        p_total = (p_aero + p_rolling) / vehicle.drivetrain_efficiency
-        return p_total
-    
     def power_balance(v_mps):
         """Power balance equation to solve."""
-        return road_load_power(v_mps) - generator_power_w
+        return steady_state_power(vehicle, v_mps) - generator_power_w
     
     # Find max speed
     try:
@@ -406,11 +417,11 @@ def calculate_max_generator_speed(
         max_speed_mps = 60.0
     
     max_speed_mph = max_speed_mps * MPS_TO_MPH
-    power_at_max = road_load_power(max_speed_mps) / 1000.0
+    power_at_max = steady_state_power(vehicle, max_speed_mps) / 1000.0
     
     # Calculate power at 75 mph
     speed_75mph_mps = 75.0 / MPS_TO_MPH
-    power_at_75mph = road_load_power(speed_75mph_mps) / 1000.0
+    power_at_75mph = steady_state_power(vehicle, speed_75mph_mps) / 1000.0
     
     return GeneratorSpeedResult(
         vehicle_group=vehicle_group,
@@ -1981,7 +1992,7 @@ def generate_html_report(
             html += """            </tr>
 """
     
-    html += """        </table>
+    html += f"""        </table>
     </div>
     
     <h2>📊 Complete Results Visualizations</h2>
@@ -2002,7 +2013,7 @@ def generate_html_report(
     </div>
     
     <footer style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #ddd; color: #95a5a6; text-align: center;">
-        <p>Unified EREV Generator Comparison Study • Road Load Simulator</p>
+        <p>Unified EREV Generator Comparison Study • Air density {next(iter(vehicle_groups.values())).presets[0].get('air_density', AIR_DENSITY):.3f} kg/m³ • Road Load Simulator</p>
     </footer>
 </body>
 </html>
@@ -2032,7 +2043,9 @@ def main():
         help='Which vehicles to include in the study'
     )
     
+    add_air_density_arguments(parser)
     args = parser.parse_args()
+    air_density = air_density_from_arguments(args)
     
     # Determine which vehicles to include
     include_ramcharger = 'ramcharger' in args.vehicles or 'both' in args.vehicles
@@ -2043,9 +2056,13 @@ def main():
     print("=" * 70)
     
     # Create output directory
-    output_dir = os.path.join(OUTPUT_BASE, STUDY_NAME)
+    study_name = STUDY_NAME
+    if air_density != AIR_DENSITY:
+        study_name += f"_air{air_density:.3f}"
+    output_dir = os.path.join(OUTPUT_BASE, study_name)
     os.makedirs(output_dir, exist_ok=True)
     print(f"\nOutput directory: {output_dir}")
+    print(f"Air density: {air_density:.3f} kg/m³")
     
     # Load vehicle presets
     print("\nLoading vehicle presets...")
@@ -2057,6 +2074,10 @@ def main():
     if not vehicle_groups:
         print("ERROR: No vehicles loaded!")
         return
+    
+    for group in vehicle_groups.values():
+        for preset in group.presets:
+            preset['air_density'] = air_density
     
     for group_key, group in vehicle_groups.items():
         print(f"  {group.display_name}: {len(group.presets)} configurations, {int(group.generator_kw)} kW generator")

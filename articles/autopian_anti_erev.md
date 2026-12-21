@@ -66,11 +66,11 @@ The efficiency drops off a cliff with trailers:
 
 | Configuration | Highway 75 MPH Efficiency |
 |--------------|---------------------------|
-| Ram 1500 REV (base) | 1.12 mi/kWh |
-| Ram + Boxy Long RV | 0.18 mi/kWh |
-| Ram + Livestock Trailer | 0.16 mi/kWh |
+| Ram 1500 REV (base) | 1.36 mi/kWh |
+| Ram + Boxy Long RV | 0.15 mi/kWh |
+| Ram + Livestock Trailer | 0.13 mi/kWh |
 
-That's an **85% efficiency loss** when towing. You're burning fuel at an alarming rate, AND draining the battery.
+That's a **90% efficiency loss** when towing. You're burning fuel at an alarming rate, AND draining the battery.
 
 For comparison, a diesel F-250 towing the same load gets about 10-12 MPG. Not great, but consistent. And you can refuel in 5 minutes and go another 500 miles.
 
@@ -91,7 +91,7 @@ When you hook up that 6,000 lb travel trailer, you're now moving 13,500+ lbs of 
 
 ![Power Demand Analysis](../outputs/unified_erev_comparison_2026-01-03/generator_sizing_analysis.png)
 
-Peak power demands reach **450+ kW** for some configurations. That's not a typo. 450 kilowatts of power demand.
+Peak power demands reach **500+ kW** for some configurations. That's not a typo. 500 kilowatts of power demand.
 
 Neither the Ram's 130 kW generator nor the Scout's 100 kW generator come anywhere close to meeting that demand. The battery has to make up the difference, which means:
 
@@ -107,7 +107,7 @@ Neither the Ram's 130 kW generator nor the Scout's 100 kW generator come anywher
 EREV advocates claim you get "the best of both worlds." Let's examine that claim:
 
 ### As An Electric Vehicle:
-- **Worse range** than a dedicated BEV (84 miles EV for Ram vs 300+ for Rivian R1T)
+- **Worse range** than a dedicated BEV (111 miles EV for Ram vs 300+ for Rivian R1T)
 - **Heavier** than a dedicated BEV (carrying a useless engine and fuel tank)
 - **Less efficient** than a dedicated BEV (extra weight = more energy to move)
 
@@ -131,8 +131,8 @@ Notice how the battery depletes even with the generator running? That's because 
 For configurations like the Livestock Trailer:
 1. Battery depletes from 100% to 30% (blended threshold)
 2. Generator turns on at full power (130 kW)
-3. Power demand is still ~145 kW
-4. Battery continues depleting at 15 kW deficit
+3. Power demand is still ~222 kW
+4. Battery continues depleting at a 92 kW deficit
 5. Battery eventually hits 0%
 6. Vehicle can only produce 130 kW
 7. **Cannot maintain 75 MPH**
@@ -200,7 +200,7 @@ But the data shows the truth: when you actually tow heavy loads, the EREV's gene
 The Scout Terra EREV with a Livestock Trailer:
 - **Cannot complete** the Highway 75 MPH cycle
 - **Cannot complete** the I-70 Climb without significant battery assist
-- Shows 51% minimum SOC required just to finish I-70
+- Shows 65% minimum SOC required just to finish I-70
 
 That's not "best of both worlds." That's "worst of both worlds."
 
@@ -214,22 +214,22 @@ If you need to tow, get a real truck. If you want electric, get a real EV. Don't
 
 | Configuration | Peak Power (kW) | Avg Power (kW) | Generator Capacity (kW) | Result |
 |--------------|-----------------|----------------|------------------------|--------|
-| Scout + Boxy Moving Trailer | 144.9 | 144.9 | 100 | ❌ FAIL |
-| Scout + Boxy Long RV | 165.6 | 165.6 | 100 | ❌ FAIL |
-| Scout + Livestock Trailer | 192.1 | 192.1 | 100 | ❌ FAIL |
-| Ram + Boxy Moving Trailer | 146.0 | 146.0 | 130 | ❌ FAIL |
-| Ram + Boxy Long RV | 166.7 | 166.7 | 130 | ❌ FAIL |
-| Ram + Livestock Trailer | 193.2 | 193.2 | 130 | ❌ FAIL |
+| Scout + Boxy Moving Trailer | 161.0 | 161.0 | 100 | ❌ FAIL |
+| Scout + Boxy Long RV | 184.0 | 184.0 | 100 | ❌ FAIL |
+| Scout + Livestock Trailer | 213.5 | 213.5 | 100 | ❌ FAIL |
+| Ram + Boxy Moving Trailer | 167.9 | 167.9 | 130 | ❌ FAIL |
+| Ram + Boxy Long RV | 191.6 | 191.6 | 130 | ❌ FAIL |
+| Ram + Livestock Trailer | 222.1 | 222.1 | 130 | ❌ FAIL |
 
 ### Fuel Consumption With Heavy Trailers
 
 | Configuration | Davis Dam Fuel | I-70 Climb Fuel | Highway 75 MPH Fuel |
 |--------------|---------------|-----------------|---------------------|
-| Ram 1500 REV (base) | 0.01 gal | 0.04 gal | 1.54 gal |
-| Ram + Boxy Long RV | 2.26 gal | 2.14 gal | N/A (failed) |
-| Ram + Livestock Trailer | 2.78 gal | 5.16 gal | N/A (failed) |
+| Ram 1500 REV (base) | 0.06 gal | 0.14 gal | 0.73 gal |
+| Ram + Boxy Long RV | 2.87 gal | 4.77 gal | N/A (failed) |
+| Ram + Livestock Trailer | 3.32 gal | 5.94 gal | N/A (failed) |
 
-When you're burning nearly **3 gallons** for a 34-mile Davis Dam climb, is this really the future?
+When you're burning more than **3 gallons** for a 34-mile Davis Dam climb, is this really the future?
 
 ---
 

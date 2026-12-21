@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Ram 1500 Ramcharger Generator Sizing Study
+Ram 1500 REV Generator Sizing Study
 ===========================================
-Batch simulation of Ram 1500 Ramcharger EREV configurations across multiple drive cycles.
+Batch simulation of Ram 1500 REV EREV configurations across multiple drive cycles.
 Generates comparative HTML report with tables and charts.
 
 Author: GitHub Copilot
@@ -12,6 +12,7 @@ Date: January 2026
 import os
 import json
 import numpy as np
+import argparse
 import matplotlib
 matplotlib.use('Agg')  # Use non-interactive backend
 import matplotlib.pyplot as plt
@@ -29,7 +30,10 @@ from road_load_simulator import (
     GASOLINE_ENERGY_KWH_PER_GALLON,
     MPS_TO_MPH,
     AIR_DENSITY,
-    GRAVITY
+    electrical_power,
+    steady_state_power,
+    add_air_density_arguments,
+    air_density_from_arguments
 )
 from scipy.optimize import brentq
 
@@ -72,14 +76,14 @@ GENERATOR_CAPACITY_KW = 130.0
 # Helper Functions
 # =============================================================================
 def load_ramcharger_presets(json_path: str = 'vehicle_presets.json') -> List[Dict[str, Any]]:
-    """Load all Ram 1500 Ramcharger EREV presets from JSON file."""
+    """Load all Ram 1500 REV EREV presets from JSON file."""
     with open(json_path, 'r') as f:
         data = json.load(f)
     
-    # Filter for Ram Ramcharger EREV variants
+    # Filter for Ram 1500 REV variants
     ram_presets = [
         p for p in data['presets'] 
-        if 'Ram 1500 Ramcharger' in p.get('name', '')
+        if 'Ram 1500 REV' in p.get('name', '')
     ]
     
     return ram_presets
@@ -92,6 +96,7 @@ def preset_to_vehicle_params(preset: Dict[str, Any]) -> VehicleParams:
         frontal_area=preset['frontal_area'],
         drag_coefficient=preset['cd'],
         rolling_resistance=preset['crr'],
+        air_density=preset.get('air_density', AIR_DENSITY),
         vehicle_class=preset['vehicle_class'],
         drivetrain_efficiency=preset.get('drivetrain_efficiency', 0.9),
         regen_efficiency=preset['regen'],
@@ -213,8 +218,8 @@ def run_single_cycle_simulation(
     cycle = load_drive_cycle(cycle_file)
     road_load = calculate_road_load(vehicle, cycle)
     
-    # Peak and average power (at wheel, positive only for traction)
-    power_kw = road_load.power / 1000.0
+    # Peak and average electrical power (average over traction only)
+    power_kw = electrical_power(vehicle, road_load.power) / 1000.0
     peak_power_kw = float(np.max(power_kw))
     avg_power_kw = float(np.mean(power_kw[power_kw > 0])) if np.any(power_kw > 0) else 0.0
     
@@ -299,7 +304,7 @@ def run_highway_75mph_range_test(
     # Calculate road load to get peak power
     cycle = load_drive_cycle(cycle_file)
     road_load = calculate_road_load(vehicle, cycle)
-    power_kw = road_load.power / 1000.0
+    power_kw = electrical_power(vehicle, road_load.power) / 1000.0
     peak_power_kw = float(np.max(power_kw))
     
     # Run range estimation
@@ -335,26 +340,16 @@ def calculate_max_generator_speed(
     """
     Calculate maximum steady-state speed achievable on generator power alone.
     
-    Solves for speed where: P_generator = P_aero + P_rolling
+    Solves for speed where: P_generator = (P_aero + P_rolling + P_aux) / drivetrain_efficiency
     Where:
         P_aero = 0.5 * rho * Cd * A * v^3
         P_rolling = Crr * m * g * v
     """
     generator_power_w = generator_power_kw * 1000.0
     
-    def road_load_power(v_mps):
-        """Calculate power required at given speed (flat road, no acceleration)."""
-        # Aerodynamic power: P = 0.5 * rho * Cd * A * v^3
-        p_aero = 0.5 * AIR_DENSITY * vehicle.drag_coefficient * vehicle.frontal_area * (v_mps ** 3)
-        # Rolling resistance power: P = Crr * m * g * v
-        p_rolling = vehicle.rolling_resistance * vehicle.mass * GRAVITY * v_mps
-        # Auxiliary power
-        p_aux = vehicle.auxiliary_power
-        return p_aero + p_rolling + p_aux
-    
     def power_balance(v_mps):
         """Return difference between generator power and required power."""
-        return generator_power_w - road_load_power(v_mps)
+        return generator_power_w - steady_state_power(vehicle, v_mps)
     
     # Find max speed where generator can sustain (search from 1 m/s to 60 m/s = 134 mph)
     try:
@@ -369,11 +364,11 @@ def calculate_max_generator_speed(
         max_speed_mps = 60.0 if power_balance(60.0) > 0 else 0.0
     
     max_speed_mph = max_speed_mps * MPS_TO_MPH
-    power_at_max = road_load_power(max_speed_mps) / 1000.0
+    power_at_max = steady_state_power(vehicle, max_speed_mps) / 1000.0
     
     # Calculate power at 75 mph
     speed_75mph_mps = 75.0 / MPS_TO_MPH
-    power_at_75mph = road_load_power(speed_75mph_mps) / 1000.0
+    power_at_75mph = steady_state_power(vehicle, speed_75mph_mps) / 1000.0
     
     return GeneratorSpeedResult(
         vehicle_name=vehicle_name,
@@ -400,15 +395,15 @@ def generate_efficiency_bar_chart(
     vehicles = list(set(r.vehicle_name for r in results))
     
     # Sort vehicles - base first, then trailers
-    vehicles.sort(key=lambda x: (0 if x == 'Ram 1500 Ramcharger' else 1, x))
+    vehicles.sort(key=lambda x: (0 if x == 'Ram 1500 REV' else 1, x))
     
     # Create short labels for vehicles
     short_labels = []
     for v in vehicles:
-        if v == 'Ram 1500 Ramcharger':
+        if v == 'Ram 1500 REV':
             short_labels.append('Base')
         else:
-            short_labels.append(v.replace('Ram 1500 Ramcharger + ', '').replace(' Trailer', ''))
+            short_labels.append(v.replace('Ram 1500 REV + ', '').replace(' Trailer', ''))
     
     x = np.arange(len(cycles))
     width = 0.12
@@ -452,14 +447,14 @@ def generate_power_demand_chart(
     """Generate peak vs average power chart."""
     cycles = list(DRIVE_CYCLES.keys())
     vehicles = list(set(r.vehicle_name for r in results))
-    vehicles.sort(key=lambda x: (0 if x == 'Ram 1500 Ramcharger' else 1, x))
+    vehicles.sort(key=lambda x: (0 if x == 'Ram 1500 REV' else 1, x))
     
     short_labels = []
     for v in vehicles:
-        if v == 'Ram 1500 Ramcharger':
+        if v == 'Ram 1500 REV':
             short_labels.append('Base')
         else:
-            short_labels.append(v.replace('Ram 1500 Ramcharger + ', '').replace(' Trailer', ''))
+            short_labels.append(v.replace('Ram 1500 REV + ', '').replace(' Trailer', ''))
     
     fig, axes = plt.subplots(1, 2, figsize=(16, 6))
     
@@ -539,12 +534,12 @@ def generate_soc_profile_charts(
         cycle_results = [r for r in results if r.cycle_name == cycle_key]
         
         for r in cycle_results:
-            if r.vehicle_name == 'Ram 1500 Ramcharger':
+            if r.vehicle_name == 'Ram 1500 REV':
                 label = 'Base'
                 linestyle = '-'
                 linewidth = 2.5
             else:
-                label = r.vehicle_name.replace('Ram 1500 Ramcharger + ', '').replace(' Trailer', '')
+                label = r.vehicle_name.replace('Ram 1500 REV + ', '').replace(' Trailer', '')
                 linestyle = '--'
                 linewidth = 1.5
             
@@ -573,14 +568,14 @@ def generate_generator_utilization_chart(
     """Generate generator runtime and energy charts."""
     cycles = list(DRIVE_CYCLES.keys())
     vehicles = list(set(r.vehicle_name for r in results))
-    vehicles.sort(key=lambda x: (0 if x == 'Ram 1500 Ramcharger' else 1, x))
+    vehicles.sort(key=lambda x: (0 if x == 'Ram 1500 REV' else 1, x))
     
     short_labels = []
     for v in vehicles:
-        if v == 'Ram 1500 Ramcharger':
+        if v == 'Ram 1500 REV':
             short_labels.append('Base')
         else:
-            short_labels.append(v.replace('Ram 1500 Ramcharger + ', '').replace(' Trailer', ''))
+            short_labels.append(v.replace('Ram 1500 REV + ', '').replace(' Trailer', ''))
     
     fig, axes = plt.subplots(1, 2, figsize=(16, 6))
     
@@ -643,14 +638,14 @@ def generate_range_comparison_chart(
     output_dir: str
 ) -> str:
     """Generate multi-cycle range comparison chart with stacked bars."""
-    range_results_sorted = sorted(range_results, key=lambda x: (0 if x.vehicle_name == 'Ram 1500 Ramcharger' else 1, x.vehicle_name))
+    range_results_sorted = sorted(range_results, key=lambda x: (0 if x.vehicle_name == 'Ram 1500 REV' else 1, x.vehicle_name))
     
     short_labels = []
     for r in range_results_sorted:
-        if r.vehicle_name == 'Ram 1500 Ramcharger':
+        if r.vehicle_name == 'Ram 1500 REV':
             short_labels.append('Base')
         else:
-            short_labels.append(r.vehicle_name.replace('Ram 1500 Ramcharger + ', '').replace(' Trailer', ''))
+            short_labels.append(r.vehicle_name.replace('Ram 1500 REV + ', '').replace(' Trailer', ''))
     
     x = np.arange(len(range_results_sorted))
     width = 0.6
@@ -700,7 +695,7 @@ def generate_html_report(
     
     # Sort vehicles
     vehicles = list(set(r.vehicle_name for r in cycle_results))
-    vehicles.sort(key=lambda x: (0 if x == 'Ram 1500 Ramcharger' else 1, x))
+    vehicles.sort(key=lambda x: (0 if x == 'Ram 1500 REV' else 1, x))
     
     cycles = list(DRIVE_CYCLES.keys())
     
@@ -709,7 +704,7 @@ def generate_html_report(
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Ram 1500 Ramcharger Generator Sizing Study</title>
+    <title>Ram 1500 REV Generator Sizing Study</title>
     <style>
         body {{
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
@@ -821,16 +816,16 @@ def generate_html_report(
     </style>
 </head>
 <body>
-    <h1>🔋 Ram 1500 Ramcharger EREV Generator Sizing Study</h1>
+    <h1>🔋 Ram 1500 REV EREV Generator Sizing Study</h1>
     <p class="timestamp">Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
     
     <div class="summary-box">
         <h3>Study Overview</h3>
-        <p>This study evaluates the Ram 1500 Ramcharger EREV's <strong>130 kW generator</strong> across various towing configurations and demanding drive cycles.</p>
+        <p>This study evaluates the Ram 1500 REV EREV's <strong>130 kW generator</strong> across various towing configurations and demanding drive cycles.</p>
         <ul>
             <li><strong>Vehicles Tested:</strong> {len(vehicles)} configurations (base + 6 trailer combinations)</li>
             <li><strong>Drive Cycles:</strong> {len(cycles)} cycles (Davis Dam, I-70 Climb, Highway 75 MPH, US06)</li>
-            <li><strong>Starting SOC:</strong> {STARTING_SOC}%</li>
+            <li><strong>Starting SOC:</strong> {STARTING_SOC_100}%</li>
             <li><strong>EREV Mode:</strong> Blended (generator assists at high power demand)</li>
         </ul>
     </div>
@@ -852,10 +847,10 @@ def generate_html_report(
     # Add vehicle configuration rows
     for preset in presets:
         name = preset['name']
-        if name == 'Ram 1500 Ramcharger':
+        if name == 'Ram 1500 REV':
             display_name = 'Base (No Trailer)'
         else:
-            display_name = name.replace('Ram 1500 Ramcharger + ', '')
+            display_name = name.replace('Ram 1500 REV + ', '')
         
         html += f"""            <tr>
                 <td class="vehicle-name">{display_name}</td>
@@ -873,7 +868,7 @@ def generate_html_report(
     
     <h2>⚡ Table 2: Power Demand Summary</h2>
     <div class="section">
-        <p>Peak and average power demand at the wheels for each vehicle/cycle combination. Values exceeding the 130 kW generator capacity are highlighted.</p>
+        <p>Peak and average electrical power demand (wheel power plus drivetrain losses) for each vehicle/cycle combination. Values exceeding the 130 kW generator capacity are highlighted.</p>
         <table>
             <tr>
                 <th rowspan="2">Configuration</th>
@@ -897,10 +892,10 @@ def generate_html_report(
     
     # Add power data rows
     for vehicle in vehicles:
-        if vehicle == 'Ram 1500 Ramcharger':
+        if vehicle == 'Ram 1500 REV':
             display_name = 'Base (No Trailer)'
         else:
-            display_name = vehicle.replace('Ram 1500 Ramcharger + ', '')
+            display_name = vehicle.replace('Ram 1500 REV + ', '')
         
         html += f'            <tr>\n                <td class="vehicle-name">{display_name}</td>\n'
         
@@ -947,10 +942,10 @@ def generate_html_report(
     
     # Add efficiency data rows
     for vehicle in vehicles:
-        if vehicle == 'Ram 1500 Ramcharger':
+        if vehicle == 'Ram 1500 REV':
             display_name = 'Base (No Trailer)'
         else:
-            display_name = vehicle.replace('Ram 1500 Ramcharger + ', '')
+            display_name = vehicle.replace('Ram 1500 REV + ', '')
         
         html += f'            <tr>\n                <td class="vehicle-name">{display_name}</td>\n'
         
@@ -998,10 +993,10 @@ def generate_html_report(
     
     # Add generator utilization rows
     for vehicle in vehicles:
-        if vehicle == 'Ram 1500 Ramcharger':
+        if vehicle == 'Ram 1500 REV':
             display_name = 'Base (No Trailer)'
         else:
-            display_name = vehicle.replace('Ram 1500 Ramcharger + ', '')
+            display_name = vehicle.replace('Ram 1500 REV + ', '')
         
         html += f'            <tr>\n                <td class="vehicle-name">{display_name}</td>\n'
         
@@ -1039,13 +1034,13 @@ def generate_html_report(
 """
     
     # Sort range results
-    range_results_sorted = sorted(range_results, key=lambda x: (0 if x.vehicle_name == 'Ram 1500 Ramcharger' else 1, x.vehicle_name))
+    range_results_sorted = sorted(range_results, key=lambda x: (0 if x.vehicle_name == 'Ram 1500 REV' else 1, x.vehicle_name))
     
     for r in range_results_sorted:
-        if r.vehicle_name == 'Ram 1500 Ramcharger':
+        if r.vehicle_name == 'Ram 1500 REV':
             display_name = 'Base (No Trailer)'
         else:
-            display_name = r.vehicle_name.replace('Ram 1500 Ramcharger + ', '')
+            display_name = r.vehicle_name.replace('Ram 1500 REV + ', '')
         
         html += f"""            <tr>
                 <td class="vehicle-name">{display_name}</td>
@@ -1114,7 +1109,7 @@ def generate_html_report(
     if deficit_configs:
         html += "            <li><strong>Power Deficits Detected:</strong> The 130 kW generator was insufficient in the following scenarios:</li>\n            <ul>\n"
         for d in deficit_configs:
-            name = 'Base' if d['vehicle'] == 'Ram 1500 Ramcharger' else d['vehicle'].replace('Ram 1500 Ramcharger + ', '')
+            name = 'Base' if d['vehicle'] == 'Ram 1500 REV' else d['vehicle'].replace('Ram 1500 REV + ', '')
             html += f"                <li>{name} on {d['cycle']}: {d['count']} deficit events, max shortfall of {d['max_deficit']:.1f} kW</li>\n"
         html += "            </ul>\n"
     else:
@@ -1124,19 +1119,19 @@ def generate_html_report(
     max_peak = max(cycle_results, key=lambda x: x.peak_power_kw)
     max_avg = max(cycle_results, key=lambda x: x.avg_power_kw)
     
-    peak_name = 'Base' if max_peak.vehicle_name == 'Ram 1500 Ramcharger' else max_peak.vehicle_name.replace('Ram 1500 Ramcharger + ', '')
-    avg_name = 'Base' if max_avg.vehicle_name == 'Ram 1500 Ramcharger' else max_avg.vehicle_name.replace('Ram 1500 Ramcharger + ', '')
+    peak_name = 'Base' if max_peak.vehicle_name == 'Ram 1500 REV' else max_peak.vehicle_name.replace('Ram 1500 REV + ', '')
+    avg_name = 'Base' if max_avg.vehicle_name == 'Ram 1500 REV' else max_avg.vehicle_name.replace('Ram 1500 REV + ', '')
     
     html += f"""            <li><strong>Highest Peak Power Demand:</strong> {peak_name} on {max_peak.cycle_display_name} at {max_peak.peak_power_kw:.1f} kW</li>
             <li><strong>Highest Average Power Demand:</strong> {avg_name} on {max_avg.cycle_display_name} at {max_avg.avg_power_kw:.1f} kW</li>
 """
     
     # Range impact
-    base_range = next((r for r in range_results if r.vehicle_name == 'Ram 1500 Ramcharger'), None)
+    base_range = next((r for r in range_results if r.vehicle_name == 'Ram 1500 REV'), None)
     if base_range:
         worst_range = min(range_results, key=lambda x: x.total_range_miles)
         range_reduction = ((base_range.total_range_miles - worst_range.total_range_miles) / base_range.total_range_miles) * 100
-        worst_name = worst_range.vehicle_name.replace('Ram 1500 Ramcharger + ', '')
+        worst_name = worst_range.vehicle_name.replace('Ram 1500 REV + ', '')
         html += f"""            <li><strong>Range Impact:</strong> The {worst_name} configuration reduces total range by {range_reduction:.0f}% compared to the base vehicle ({worst_range.total_range_miles:.0f} mi vs {base_range.total_range_miles:.0f} mi).</li>
 """
     
@@ -1144,7 +1139,7 @@ def generate_html_report(
     </div>
     
     <footer style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #ddd; color: #95a5a6; text-align: center;">
-        <p>Ram 1500 Ramcharger Generator Sizing Study • Road Load Simulator</p>
+        <p>Ram 1500 REV Generator Sizing Study • Road Load Simulator</p>
     </footer>
 </body>
 </html>
@@ -1163,18 +1158,30 @@ def generate_html_report(
 # =============================================================================
 def main():
     """Run the complete generator sizing study."""
+    parser = argparse.ArgumentParser(description='Ram 1500 REV EREV generator sizing study')
+    add_air_density_arguments(parser)
+    air_density = air_density_from_arguments(parser.parse_args())
+    
     print("=" * 60)
-    print("Ram 1500 Ramcharger EREV Generator Sizing Study")
+    print("Ram 1500 REV EREV Generator Sizing Study")
     print("=" * 60)
     
     # Create output directory
-    output_dir = os.path.join(OUTPUT_BASE, STUDY_NAME)
+    study_name = STUDY_NAME
+    if air_density != AIR_DENSITY:
+        study_name += f"_air{air_density:.3f}"
+    output_dir = os.path.join(OUTPUT_BASE, study_name)
     os.makedirs(output_dir, exist_ok=True)
     print(f"\nOutput directory: {output_dir}")
+    print(f"Air density: {air_density:.3f} kg/m³")
     
     # Load vehicle presets
-    print("\nLoading Ram 1500 Ramcharger EREV presets...")
+    print("\nLoading Ram 1500 REV EREV presets...")
     presets = load_ramcharger_presets()
+    if not presets:
+        raise SystemExit("No matching presets found in vehicle_presets.json")
+    for preset in presets:
+        preset['air_density'] = air_density
     print(f"Found {len(presets)} configurations:")
     for p in presets:
         print(f"  - {p['name']}")
@@ -1382,7 +1389,7 @@ def main():
         print(f"\n  ⚠️ WARNING: {exceed_75mph_count} configuration(s) require more than 130 kW at 75 mph!")
         for r in range_results_75mph:
             if r.exceeds_generator:
-                name = 'Base' if r.vehicle_name == 'Ram 1500 Ramcharger' else r.vehicle_name.replace('Ram 1500 Ramcharger + ', '')
+                name = 'Base' if r.vehicle_name == 'Ram 1500 REV' else r.vehicle_name.replace('Ram 1500 REV + ', '')
                 print(f"     - {name}: {r.peak_power_kw:.1f} kW")
     else:
         print("\n  ✓ All configurations can sustain 75 mph within generator capacity.")
@@ -1463,7 +1470,7 @@ def generate_html_report_extended(
     
     # Sort vehicles
     vehicles = list(set(r.vehicle_name for r in cycle_results_100))
-    vehicles.sort(key=lambda x: (0 if x == 'Ram 1500 Ramcharger' else 1, x))
+    vehicles.sort(key=lambda x: (0 if x == 'Ram 1500 REV' else 1, x))
     
     cycles = list(DRIVE_CYCLES.keys())
     
@@ -1472,7 +1479,7 @@ def generate_html_report_extended(
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Ram 1500 Ramcharger Generator Sizing Study</title>
+    <title>Ram 1500 REV Generator Sizing Study</title>
     <style>
         body {{
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, sans-serif;
@@ -1516,12 +1523,12 @@ def generate_html_report_extended(
     </style>
 </head>
 <body>
-    <h1>🔋 Ram 1500 Ramcharger EREV Generator Sizing Study</h1>
+    <h1>🔋 Ram 1500 REV EREV Generator Sizing Study</h1>
     <p class="timestamp">Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
     
     <div class="summary-box">
         <h3>Study Overview</h3>
-        <p>This study evaluates the Ram 1500 Ramcharger EREV's <strong>130 kW generator</strong> across various towing configurations and demanding drive cycles.</p>
+        <p>This study evaluates the Ram 1500 REV EREV's <strong>130 kW generator</strong> across various towing configurations and demanding drive cycles.</p>
         <ul>
             <li><strong>Vehicles Tested:</strong> {len(vehicles)} configurations (base + 6 trailer combinations)</li>
             <li><strong>Drive Cycles:</strong> {len(cycles)} cycles (Davis Dam, I-70 Climb, Highway 75 MPH, US06)</li>
@@ -1542,10 +1549,10 @@ def generate_html_report_extended(
         <ul>
 """
         for r in exceed_configs:
-            name = 'Base' if r.vehicle_name == 'Ram 1500 Ramcharger' else r.vehicle_name.replace('Ram 1500 Ramcharger + ', '')
+            name = 'Base' if r.vehicle_name == 'Ram 1500 REV' else r.vehicle_name.replace('Ram 1500 REV + ', '')
             html += f"            <li><strong>{name}</strong>: Requires {r.peak_power_kw:.1f} kW at 75 mph (exceeds 130 kW generator)</li>\n"
         for r in cannot_sustain:
-            name = 'Base' if r.vehicle_name == 'Ram 1500 Ramcharger' else r.vehicle_name.replace('Ram 1500 Ramcharger + ', '')
+            name = 'Base' if r.vehicle_name == 'Ram 1500 REV' else r.vehicle_name.replace('Ram 1500 REV + ', '')
             html += f"            <li><strong>{name}</strong>: Max sustainable speed on generator alone: {r.max_speed_mph:.0f} mph</li>\n"
         html += """        </ul>
     </div>
@@ -1569,7 +1576,7 @@ def generate_html_report_extended(
     
     for preset in presets:
         name = preset['name']
-        display_name = 'Base (No Trailer)' if name == 'Ram 1500 Ramcharger' else name.replace('Ram 1500 Ramcharger + ', '')
+        display_name = 'Base (No Trailer)' if name == 'Ram 1500 REV' else name.replace('Ram 1500 REV + ', '')
         html += f"""            <tr>
                 <td class="vehicle-name">{display_name}</td>
                 <td>{preset['mass']:.0f}</td>
@@ -1600,8 +1607,8 @@ def generate_html_report_extended(
             </tr>
 """
     
-    for r in sorted(generator_speed_results, key=lambda x: (0 if x.vehicle_name == 'Ram 1500 Ramcharger' else 1, x.vehicle_name)):
-        display_name = 'Base (No Trailer)' if r.vehicle_name == 'Ram 1500 Ramcharger' else r.vehicle_name.replace('Ram 1500 Ramcharger + ', '')
+    for r in sorted(generator_speed_results, key=lambda x: (0 if x.vehicle_name == 'Ram 1500 REV' else 1, x.vehicle_name)):
+        display_name = 'Base (No Trailer)' if r.vehicle_name == 'Ram 1500 REV' else r.vehicle_name.replace('Ram 1500 REV + ', '')
         sustain_class = 'ok' if r.can_sustain_75mph else 'exceed'
         sustain_text = 'Yes ✓' if r.can_sustain_75mph else 'No ✗'
         power_class = '' if r.power_at_75mph_kw <= 130 else 'exceed'
@@ -1622,7 +1629,7 @@ def generate_html_report_extended(
     html += """
     <h2>⚡ Table 3: Power Demand Summary</h2>
     <div class="section">
-        <p>Peak and average power demand at the wheels. Values exceeding 130 kW are highlighted.</p>
+        <p>Peak and average electrical power demand (wheel power plus drivetrain losses). Values exceeding 130 kW are highlighted.</p>
         <table>
             <tr>
                 <th rowspan="2">Configuration</th>
@@ -1643,7 +1650,7 @@ def generate_html_report_extended(
 """
     
     for vehicle in vehicles:
-        display_name = 'Base (No Trailer)' if vehicle == 'Ram 1500 Ramcharger' else vehicle.replace('Ram 1500 Ramcharger + ', '')
+        display_name = 'Base (No Trailer)' if vehicle == 'Ram 1500 REV' else vehicle.replace('Ram 1500 REV + ', '')
         html += f'            <tr>\n                <td class="vehicle-name">{display_name}</td>\n'
         
         for cycle_key in cycles:
@@ -1689,7 +1696,7 @@ def generate_html_report_extended(
 """
     
     for vehicle in vehicles:
-        display_name = 'Base (No Trailer)' if vehicle == 'Ram 1500 Ramcharger' else vehicle.replace('Ram 1500 Ramcharger + ', '')
+        display_name = 'Base (No Trailer)' if vehicle == 'Ram 1500 REV' else vehicle.replace('Ram 1500 REV + ', '')
         html += f'            <tr>\n                <td class="vehicle-name">{display_name}</td>\n'
         
         for cycle_key in cycles:
@@ -1735,7 +1742,7 @@ def generate_html_report_extended(
 """
     
     for vehicle in vehicles:
-        display_name = 'Base (No Trailer)' if vehicle == 'Ram 1500 Ramcharger' else vehicle.replace('Ram 1500 Ramcharger + ', '')
+        display_name = 'Base (No Trailer)' if vehicle == 'Ram 1500 REV' else vehicle.replace('Ram 1500 REV + ', '')
         html += f'            <tr>\n                <td class="vehicle-name">{display_name}</td>\n'
         
         for cycle_key in cycles:
@@ -1771,8 +1778,8 @@ def generate_html_report_extended(
             </tr>
 """
     
-    for r in sorted(range_results_multi, key=lambda x: (0 if x.vehicle_name == 'Ram 1500 Ramcharger' else 1, x.vehicle_name)):
-        display_name = 'Base (No Trailer)' if r.vehicle_name == 'Ram 1500 Ramcharger' else r.vehicle_name.replace('Ram 1500 Ramcharger + ', '')
+    for r in sorted(range_results_multi, key=lambda x: (0 if x.vehicle_name == 'Ram 1500 REV' else 1, x.vehicle_name)):
+        display_name = 'Base (No Trailer)' if r.vehicle_name == 'Ram 1500 REV' else r.vehicle_name.replace('Ram 1500 REV + ', '')
         html += f"""            <tr>
                 <td class="vehicle-name">{display_name}</td>
                 <td><strong>{r.total_range_miles:.0f}</strong></td>
@@ -1810,8 +1817,8 @@ def generate_html_report_extended(
             </tr>
 """
     
-    for r in sorted(range_results_75mph, key=lambda x: (0 if x.vehicle_name == 'Ram 1500 Ramcharger' else 1, x.vehicle_name)):
-        display_name = 'Base (No Trailer)' if r.vehicle_name == 'Ram 1500 Ramcharger' else r.vehicle_name.replace('Ram 1500 Ramcharger + ', '')
+    for r in sorted(range_results_75mph, key=lambda x: (0 if x.vehicle_name == 'Ram 1500 REV' else 1, x.vehicle_name)):
+        display_name = 'Base (No Trailer)' if r.vehicle_name == 'Ram 1500 REV' else r.vehicle_name.replace('Ram 1500 REV + ', '')
         exceed_class = 'exceed' if r.exceeds_generator else ''
         exceed_text = 'Yes ⚠️' if r.exceeds_generator else 'No ✓'
         max_speed = max_speed_lookup.get(r.vehicle_name, 0)
@@ -1871,7 +1878,7 @@ def generate_html_report_extended(
     </div>
     
     <footer style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #ddd; color: #95a5a6; text-align: center;">
-        <p>Ram 1500 Ramcharger Generator Sizing Study • Road Load Simulator</p>
+        <p>Ram 1500 REV Generator Sizing Study • Air density {presets[0].get('air_density', AIR_DENSITY):.3f} kg/m³ • Road Load Simulator</p>
     </footer>
 </body>
 </html>

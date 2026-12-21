@@ -6,30 +6,30 @@ This table summarizes which vehicle/trailer configurations can complete each dri
 
 | Configuration | Davis Dam | I-70 Climb | Highway 75 MPH | US06 |
 |--------------|:---------:|:----------:|:--------------:|:----:|
-| Base Vehicle | ✅ 0% | ✅ 0% | ✅ 0% | ✅ 2% |
-| + Boxy Moving Trailer | ⚡ 11% | ⚡ 13% | ❌ | ⚡ 3% |
-| + Boxy Long RV | ⚡ 18% | ⚡ 23% | ❌ | ⚡ 5% |
-| + Streamlined RV | ⚡ 1% | ⚡ 3% | ❌ | ✅ 0% |
-| + Open Car Hauler | ⚡ 5% | ⚡ 7% | ❌ | ⚡ 1% |
+| Base Vehicle | ✅ 0% | ✅ 0% | ✅ 0% | ✅ 0% |
+| + Boxy Moving Trailer | ⚡ 7% | ⚡ 5% | ❌ | ✅ 0% |
+| + Boxy Long RV | ⚡ 14% | ⚡ 19% | ❌ | ⚡ 2% |
+| + Streamlined RV | ✅ 0% | ✅ 0% | ✅ 0% | ✅ 0% |
+| + Open Car Hauler | ✅ 1% | ✅ 0% | ✅ 0% | ✅ 0% |
 | + Flatbed Utility | ✅ 0% | ✅ 0% | ✅ 0% | ✅ 0% |
-| + Livestock Trailer | ⚡ 23% | ⚡ 32% | ❌ | ⚡ 6% |
+| + Livestock Trailer | ⚡ 18% | ⚡ 50% | ❌ | ⚡ 5% |
 
 ## Scout Terra EREV (100 kW Generator)
 
 | Configuration | Davis Dam | I-70 Climb | Highway 75 MPH | US06 |
 |--------------|:---------:|:----------:|:--------------:|:----:|
 | Base Vehicle | ✅ 0% | ✅ 0% | ✅ 0% | ✅ 0% |
-| + Boxy Moving Trailer | ⚡ 19% | ⚡ 27% | ❌ | ⚡ 5% |
-| + Boxy Long RV | ⚡ 28% | ⚡ 40% | ❌ | ⚡ 8% |
-| + Streamlined RV | ⚡ 8% | ⚡ 10% | ✅ 0% | ⚡ 3% |
-| + Open Car Hauler | ⚡ 13% | ⚡ 16% | ❌ | ⚡ 2% |
-| + Flatbed Utility | ⚡ 2% | ⚡ 2% | ✅ 0% | ✅ 0% |
-| + Livestock Trailer | ⚡ 34% | ⚡ 51% | ❌ | ⚡ 10% |
+| + Boxy Moving Trailer | ⚡ 15% | ⚡ 23% | ❌ | ⚡ 3% |
+| + Boxy Long RV | ⚡ 25% | ⚡ 50% | ❌ | ⚡ 6% |
+| + Streamlined RV | ⚡ 4% | ✅ 0% | ✅ 0% | ✅ 0% |
+| + Open Car Hauler | ⚡ 9% | ⚡ 6% | ⚡ 19% | ✅ 0% |
+| + Flatbed Utility | ✅ 0% | ✅ 0% | ✅ 0% | ✅ 0% |
+| + Livestock Trailer | ⚡ 44% | ⚡ 65% | ❌ | ⚡ 8% |
 
 ## Legend
 
 - ✅ **0-1%**: Generator can handle this alone - start at any SOC
-- ⚡ **2-50%**: Battery assist needed - percentage shows minimum starting SOC
+- ⚡ **2-65%**: Battery assist needed - percentage shows minimum starting SOC
 - ❌ **N/A**: Cannot complete - power demand exceeds combined generator + battery capacity
 
 ## Key Insights
@@ -42,7 +42,7 @@ This table summarizes which vehicle/trailer configurations can complete each dri
 
 ### For Anti-EREV Argument:
 1. 6 of 14 configurations CANNOT complete Highway 75 MPH at all
-2. Heavy towing requires 20-50% battery assist even on shorter cycles
+2. Heavy towing requires up to 65% battery assist even on shorter cycles
 3. The 100 kW generator (Scout) struggles with most trailer configurations
 4. Even the 130 kW generator (Ram) fails at sustained highway speeds with heavy trailers
 

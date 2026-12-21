@@ -6,7 +6,7 @@ Provides interactive parameter input and real-time visualization.
 """
 
 import tkinter as tk
-from tkinter import ttk, filedialog, messagebox
+from tkinter import ttk, filedialog, messagebox, simpledialog
 import matplotlib.pyplot as plt
 from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
 from matplotlib.figure import Figure
@@ -33,12 +33,17 @@ from road_load_simulator import (
     save_erev_timeseries_csv,
     save_summary_html,
     generate_erev_plots,
+    generate_bev_plots,
     generate_erev_range_plots,
     generate_bev_range_plots,
     generate_erev_range_detailed_plots,
     generate_bev_range_detailed_plots,
     save_erev_range_html,
     save_bev_range_html,
+    air_density_at_altitude,
+    electrical_power,
+    AIR_DENSITY,
+    M_TO_FT,
     MPS_TO_MPH,
     W_TO_HP
 )
@@ -258,6 +263,18 @@ class RoadLoadSimulatorGUI:
         self.crr_var = tk.StringVar(value="0.01")
         ttk.Entry(vehicle_frame, textvariable=self.crr_var).grid(
             row=row, column=1, padx=5, pady=5, sticky=(tk.W, tk.E))
+        
+        row += 1
+        ttk.Label(vehicle_frame, text="Air Density (kg/m³):").grid(
+            row=row, column=0, sticky=tk.W, pady=5)
+        air_frame = ttk.Frame(vehicle_frame)
+        air_frame.grid(row=row, column=1, padx=5, pady=5, sticky=(tk.W, tk.E))
+        air_frame.columnconfigure(0, weight=1)
+        self.air_density_var = tk.StringVar(value=str(AIR_DENSITY))
+        ttk.Entry(air_frame, textvariable=self.air_density_var).grid(
+            row=0, column=0, sticky=(tk.W, tk.E))
+        ttk.Button(air_frame, text="From altitude...",
+                  command=self.set_air_density_from_altitude).grid(row=0, column=1, padx=(5, 0))
         
         self.common_row_end = row
         
@@ -564,6 +581,15 @@ class RoadLoadSimulatorGUI:
                 current_values.append(cycle_name)
                 self.cycle_dropdown['values'] = current_values
     
+    def set_air_density_from_altitude(self):
+        """Ask for an altitude and fill in the standard air density for it."""
+        altitude_ft = simpledialog.askfloat(
+            "Air Density", "Altitude (ft):", parent=self.root,
+            minvalue=-1000, maxvalue=36000)
+        if altitude_ft is not None:
+            density = air_density_at_altitude(altitude_ft / M_TO_FT)
+            self.air_density_var.set(f"{density:.3f}")
+    
     def get_vehicle_class_code(self):
         """Convert dropdown selection to vehicle class code."""
         class_map = {
@@ -584,6 +610,7 @@ class RoadLoadSimulatorGUI:
                 'frontal_area': float(self.frontal_area_var.get()),
                 'drag_coefficient': float(self.cd_var.get()),
                 'rolling_resistance': float(self.crr_var.get()),
+                'air_density': float(self.air_density_var.get()),
                 'vehicle_class': vehicle_class
             }
             
@@ -614,6 +641,9 @@ class RoadLoadSimulatorGUI:
                     'fuel_tank_gallons': float(self.gas_fuel_tank_var.get()),
                     'fuel_economy_mpg': float(self.fuel_economy_var.get())
                 })
+            
+            if params['air_density'] <= 0:
+                raise ValueError("Air density must be greater than zero")
             
             vehicle = VehicleParams(**params)
             return vehicle
@@ -766,7 +796,7 @@ class RoadLoadSimulatorGUI:
         # Plot 4: SOC / Fuel / Grade
         if self.vehicle and self.vehicle.vehicle_class == 'erev' and self.erev_results:
             # EREV SOC
-            self.ax4.plot(distance_miles, self.erev_results.soc_timeline, 'm-', linewidth=1.5)
+            self.ax4.plot(self.erev_results.distance_miles_trace, self.erev_results.soc_timeline, 'm-', linewidth=1.5)
             self.ax4.set_ylabel("SOC (%)")
             self.ax4.set_title("State of Charge")
             self.ax4.set_ylim(0, 100)
@@ -774,7 +804,7 @@ class RoadLoadSimulatorGUI:
         elif self.vehicle and self.vehicle.vehicle_class == 'bev':
             # BEV SOC
             battery_kwh = self.vehicle.battery_capacity
-            energy_used_kwh = results.energy_cumulative / 3.6e6
+            energy_used_kwh = np.cumsum(electrical_power(self.vehicle, results.power) * dt) / 3.6e6
             # Assuming starting at 100% SOC
             soc = 100.0 - (energy_used_kwh / battery_kwh * 100.0)
             self.ax4.plot(distance_miles, soc, 'm-', linewidth=1.5)
@@ -923,6 +953,7 @@ class RoadLoadSimulatorGUI:
             plot_path = os.path.join(run_output_dir, "plots.png")
             self.fig.savefig(plot_path, dpi=150, bbox_inches='tight')
             secondary_plot = None
+            extra_note = ""
             
             # Save HTML report
             # EREV-specific outputs
@@ -954,7 +985,6 @@ class RoadLoadSimulatorGUI:
             if self.vehicle.vehicle_class == 'bev':
                 bev_plot_path = generate_bev_plots(self.results, self.cycle_name, run_output_dir)
                 secondary_plot = os.path.basename(bev_plot_path)
-                extra_note = ""
 
             save_summary_html(
                 self.vehicle, self.results, self.cycle_name, 
@@ -1251,12 +1281,14 @@ class RangeEstimatorGUI:
         if vehicle.vehicle_class == 'bev':
             vehicle_text = (
                 f"Mass: {vehicle.mass} kg  |  Cd: {vehicle.drag_coefficient}  |  "
+                f"Air Density: {vehicle.air_density} kg/m³  |  "
                 f"Battery: {vehicle.battery_capacity} kWh ({vehicle.usable_battery_pct:.0f}% usable)  |  "
                 f"Aux Power: {vehicle.auxiliary_power} W"
             )
         elif vehicle.vehicle_class == 'erev':
             vehicle_text = (
                 f"Mass: {vehicle.mass} kg  |  Cd: {vehicle.drag_coefficient}  |  "
+                f"Air Density: {vehicle.air_density} kg/m³  |  "
                 f"Battery: {vehicle.battery_capacity} kWh ({vehicle.usable_battery_pct:.0f}% usable)\n"
                 f"Generator: {vehicle.generator_power_kw} kW  |  Fuel Tank: {vehicle.fuel_tank_gallons} gal  |  "
                 f"BSFC: {vehicle.bsfc_g_kwh} g/kWh  |  Mode: {vehicle.erev_mode}"
@@ -1264,6 +1296,7 @@ class RangeEstimatorGUI:
         elif vehicle.vehicle_class == 'gasoline':
             vehicle_text = (
                 f"Mass: {vehicle.mass} kg  |  Cd: {vehicle.drag_coefficient}  |  "
+                f"Air Density: {vehicle.air_density} kg/m³  |  "
                 f"Fuel Tank: {vehicle.fuel_tank_gallons} gal  |  Fuel Economy: {vehicle.fuel_economy_mpg} MPG"
             )
         else:
@@ -1298,8 +1331,8 @@ class RangeEstimatorGUI:
                 ("EPA City (UDDS)", "UDDS"),
                 ("EPA Highway (HWFET)", "HWFET"),
                 ("EPA Combined (US06)", "US06"),
-                ("Davis Dam Climb", "davis_dam_real"),
-                ("I-70 Colorado Climb", "i70_colorado_climb")
+                ("Davis Dam Climb", "davis_dam_charger"),
+                ("I-70 Colorado Climb", "el_rancho_to_frisco")
             ]
         
         for i, (text, value) in enumerate(modes):
@@ -1432,6 +1465,7 @@ class RangeEstimatorGUI:
                     f.write(f"Range: {r['range_miles']:.2f} mi ({r['range_km']:.2f} km)\n")
                     f.write(f"EV-only miles: {r['ev_only_miles']:.2f} mi\n")
                     f.write(f"Generator miles: {r['generator_miles']:.2f} mi\n")
+                    f.write(f"Miles below cycle speed: {r['power_limited_miles']:.2f} mi\n")
                     f.write(f"Fuel used: {r['fuel_used_gallons']:.3f} gal\n")
                     f.write(f"Final SOC: {r['final_soc']:.1f}%\n")
                     f.write(f"MPGe: {r['mpge']:.2f}\n")
@@ -1550,6 +1584,7 @@ class RangeEstimatorGUI:
                 ('Total Range', f"{r['range_miles']:.1f} miles  ({r['range_km']:.1f} km)"),
                 ('EV-Only Miles', f"{r['ev_only_miles']:.1f} miles"),
                 ('Generator Miles', f"{r['generator_miles']:.1f} miles"),
+                ('Miles Below Cycle Speed', f"{r['power_limited_miles']:.1f} miles (generator at its limit)"),
                 ('', ''),
                 ('Battery Energy Used', f"{r['battery_energy_kwh']:.2f} kWh"),
                 ('Fuel Used', f"{r['fuel_used_gallons']:.2f} gallons"),
@@ -1576,6 +1611,7 @@ class RangeEstimatorGUI:
                 ('Total Range', f"{r['range_miles']:.1f} miles  ({r['range_km']:.1f} km)"),
                 ('EV-Only Miles', f"{r['ev_only_miles']:.1f} miles"),
                 ('Generator Miles', f"{r['generator_miles']:.1f} miles"),
+                ('Miles Below Cycle Speed', f"{r['power_limited_miles']:.1f} miles (generator at its limit)"),
                 ('', ''),
                 ('Battery Energy Used', f"{r['battery_energy_kwh']:.2f} kWh"),
                 ('Fuel Used', f"{r['fuel_used_gallons']:.2f} gallons"),

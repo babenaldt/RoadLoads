@@ -10,6 +10,7 @@ Date: December 2024
 
 from __future__ import annotations
 
+import argparse
 import os
 import csv
 import numpy as np
@@ -22,7 +23,7 @@ from typing import Tuple, List, Optional
 # =============================================================================
 # Constants
 # =============================================================================
-AIR_DENSITY = 1.225  # kg/m³ (at sea level, 15°C)
+AIR_DENSITY = 1.225  # kg/m³ (at sea level, 15°C); default for VehicleParams.air_density
 GRAVITY = 9.81  # m/s²
 
 # Unit conversion factors
@@ -68,6 +69,9 @@ class VehicleParams:
     
     # Gasoline-specific parameters
     fuel_economy_mpg: float = 25.0  # fuel economy in miles per gallon
+    
+    # Environment
+    air_density: float = AIR_DENSITY  # kg/m³ (see air_density_at_altitude)
 
     def __str__(self) -> str:
         base = (
@@ -77,6 +81,7 @@ class VehicleParams:
             f"  Frontal Area: {self.frontal_area:.2f} m² ({self.frontal_area * M2_TO_FT2:.2f} ft²)\n"
             f"  Drag Coefficient: {self.drag_coefficient:.3f}\n"
             f"  Rolling Resistance: {self.rolling_resistance:.4f}\n"
+            f"  Air Density: {self.air_density:.3f} kg/m³\n"
         )
         
         if self.vehicle_class == 'bev':
@@ -172,7 +177,7 @@ class SimulationResults:
 # =============================================================================
 # Drive Cycle Loading
 # =============================================================================
-def load_drive_cycle(filepath: str) -> List[DriveCyclePoint]:
+def load_drive_cycle(filepath: str, speed_unit: str = 'mps') -> List[DriveCyclePoint]:
     """
     Load drive cycle from CSV file.
     
@@ -182,22 +187,26 @@ def load_drive_cycle(filepath: str) -> List[DriveCyclePoint]:
         1,5.2,0
         ...
     
-    Note: Speed values in CSV must be in m/s (meters per second).
-          This is the standard format for EPA drive cycles.
+    Note: Speed values in CSV are read as m/s (meters per second) unless
+          speed_unit says otherwise. The bundled drive cycles are in m/s.
     
     Args:
         filepath: Path to CSV file
+        speed_unit: 'mps' for m/s, 'mph' for miles per hour
         
     Returns:
         List of DriveCyclePoint objects
     """
+    if speed_unit not in ('mps', 'mph'):
+        raise ValueError(f"speed_unit must be 'mps' or 'mph', not {speed_unit!r}")
+    to_mps = 1.0 if speed_unit == 'mps' else 1.0 / MPS_TO_MPH
     cycle_points = []
     
     with open(filepath, 'r', newline='') as f:
         reader = csv.DictReader(f)
         for row in reader:
             time = float(row['time'])
-            speed = float(row['speed'])  # Must be in m/s
+            speed = float(row['speed']) * to_mps
             grade = float(row.get('grade', 0))  # Default grade to 0 if not provided
             
             cycle_points.append(DriveCyclePoint(time=time, speed=speed, grade=grade))
@@ -208,6 +217,58 @@ def load_drive_cycle(filepath: str) -> List[DriveCyclePoint]:
 # =============================================================================
 # Physics Calculations
 # =============================================================================
+def air_density_at_altitude(altitude_m: float, temperature_c: Optional[float] = None) -> float:
+    """
+    Air density in kg/m³ from the International Standard Atmosphere.
+    
+    Args:
+        altitude_m: Altitude above sea level in meters (up to 11,000)
+        temperature_c: Actual air temperature. Defaults to the standard
+            temperature for the altitude (15°C at sea level, -6.5°C per km).
+    """
+    if not -500 <= altitude_m <= 11000:
+        raise ValueError("Altitude must be between -500 and 11,000 meters")
+    standard_temp_k = 288.15 - 0.0065 * altitude_m
+    pressure_pa = 101325.0 * (standard_temp_k / 288.15) ** 5.25588
+    temp_k = standard_temp_k if temperature_c is None else temperature_c + 273.15
+    return pressure_pa / (287.05 * temp_k)
+
+
+def add_air_density_arguments(parser: argparse.ArgumentParser) -> None:
+    """Add --air-density and --altitude-ft (one or the other) to a study's command line."""
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--air-density', type=float, default=AIR_DENSITY, metavar='KG_M3',
+                       help=f'Air density in kg/m³ (default: {AIR_DENSITY}, sea level)')
+    group.add_argument('--altitude-ft', type=float, metavar='FEET',
+                       help='Use standard air density for this altitude instead')
+
+
+def air_density_from_arguments(args: argparse.Namespace) -> float:
+    """Air density in kg/m³ chosen by the arguments from add_air_density_arguments."""
+    if args.altitude_ft is not None:
+        return air_density_at_altitude(args.altitude_ft / M_TO_FT)
+    if args.air_density <= 0:
+        raise ValueError("Air density must be greater than zero")
+    return args.air_density
+
+
+def electrical_power(vehicle: VehicleParams, power):
+    """
+    Convert power from calculate_road_load to power drawn from the battery or generator.
+    
+    Traction pays drivetrain losses. Negative power is regen, which already has
+    regen efficiency applied.
+    """
+    return np.where(np.asarray(power) > 0, power / vehicle.drivetrain_efficiency, power)
+
+
+def steady_state_power(vehicle: VehicleParams, speed_mps: float) -> float:
+    """Electrical power in Watts to hold a speed on flat ground, including auxiliaries."""
+    p_aero = 0.5 * vehicle.air_density * vehicle.drag_coefficient * vehicle.frontal_area * speed_mps**3
+    p_rolling = vehicle.rolling_resistance * vehicle.mass * GRAVITY * speed_mps
+    return (p_aero + p_rolling + vehicle.auxiliary_power) / vehicle.drivetrain_efficiency
+
+
 def calculate_road_load(
     vehicle: VehicleParams,
     cycle: List[DriveCyclePoint]
@@ -251,7 +312,7 @@ def calculate_road_load(
     
     # Calculate forces
     # Aerodynamic drag: F = 0.5 * ρ * Cd * A * v²
-    force_aero = 0.5 * AIR_DENSITY * vehicle.drag_coefficient * vehicle.frontal_area * speed**2
+    force_aero = 0.5 * vehicle.air_density * vehicle.drag_coefficient * vehicle.frontal_area * speed**2
     
     # Rolling resistance: F = Crr * m * g * cos(θ)
     force_rolling = vehicle.rolling_resistance * vehicle.mass * GRAVITY * np.cos(grade_rad)
@@ -743,6 +804,8 @@ def save_erev_range_html(
     ev_only_miles = range_data.get('ev_only_miles', 0)
     generator_miles = range_data.get('generator_miles', 0)
     battery_energy_kwh = range_data.get('battery_energy_kwh', 0)
+    ev_battery_energy_kwh = range_data.get('ev_battery_energy_kwh', 0)
+    power_limited_miles = range_data.get('power_limited_miles', 0)
     fuel_used_gallons = range_data.get('fuel_used_gallons', 0)
     final_soc = range_data.get('final_soc', 0)
     cycles_completed = range_data.get('cycles_completed', 0)
@@ -936,6 +999,7 @@ def save_erev_range_html(
                 <h3>Generator-Assisted Range</h3>
                 <div class="value">{generator_miles:.1f} <span class="unit">mi</span></div>
                 <div class="secondary">{generator_percentage:.1f}% of total</div>
+                {f'<div class="secondary">{power_limited_miles:.1f} mi below cycle speed (generator at its limit)</div>' if power_limited_miles > 0 else ''}
             </div>
             <div class="card range">
                 <h3>Cycles Completed</h3>
@@ -1016,7 +1080,7 @@ def save_erev_range_html(
             </div>
             <div class="card efficiency">
                 <h3>Battery Efficiency</h3>
-                <div class="value">{(battery_energy_kwh/ev_only_miles if ev_only_miles > 0 else 0):.3f} <span class="unit">kWh/mi</span></div>
+                <div class="value">{(ev_battery_energy_kwh/ev_only_miles if ev_only_miles > 0 else 0):.3f} <span class="unit">kWh/mi</span></div>
                 <div class="secondary">EV-only portion</div>
             </div>
             <div class="card efficiency">
@@ -1055,6 +1119,10 @@ def save_erev_range_html(
             <tr>
                 <td>Rolling Resistance</td>
                 <td>{vehicle.rolling_resistance:.4f}</td>
+            </tr>
+            <tr>
+                <td>Air Density</td>
+                <td>{vehicle.air_density:.3f} kg/m³</td>
             </tr>
             <tr>
                 <td>Battery Capacity</td>
@@ -1424,6 +1492,10 @@ def save_bev_range_html(
             <tr>
                 <td>Rolling Resistance</td>
                 <td>{vehicle.rolling_resistance:.4f}</td>
+            </tr>
+            <tr>
+                <td>Air Density</td>
+                <td>{vehicle.air_density:.3f} kg/m³</td>
             </tr>
             <tr>
                 <td>Battery Capacity (Total)</td>
@@ -2110,7 +2182,7 @@ if __name__ == "__main__":
     # Path to drive cycle CSV
     # Expected format: time,speed,grade
     # Speed in m/s (or set speed_unit='mph' for mph)
-    cycle_file = "drive_cycles/example_cycle.csv"
+    cycle_file = "drive_cycles/UDDS.csv"
     
     # Check if example file exists
     if not os.path.exists(cycle_file):
@@ -2130,7 +2202,7 @@ if __name__ == "__main__":
         results = run_simulation(
             vehicle=vehicle,
             cycle_filepath=cycle_file,
-            cycle_name="Example",
+            cycle_name="UDDS",
             speed_unit='mps',
             output_dir='outputs'
         )
@@ -2139,10 +2211,34 @@ if __name__ == "__main__":
 # =============================================================================
 # Range Estimation
 # =============================================================================
+MULTI_CYCLE_SEQUENCE = [
+    ('UDDS', 4),           # 4 city cycles
+    ('HWFET', 2),          # 2 highway cycles
+    ('constant_70mph', 2)  # 2 constant speed cycles
+]
+
+
+def _cycle_battery_energy_and_distance(
+    vehicle: VehicleParams,
+    cycle: List[DriveCyclePoint]
+) -> Tuple[float, float]:
+    """Return (net battery energy in J, distance in m) for one BEV drive cycle."""
+    results = calculate_road_load(vehicle, cycle)
+    dt = np.diff(results.time, prepend=0)
+    energy_j = float(np.sum(electrical_power(vehicle, results.power) * dt))
+    distance_m = float(np.sum(results.speed * dt))
+    if energy_j <= 0:
+        raise ValueError(
+            "This drive cycle recovers at least as much energy as it uses, "
+            "so repeating it never drains the battery."
+        )
+    return energy_j, distance_m
+
+
 def estimate_range(
     vehicle: VehicleParams,
     cycle_filepath: str,
-    usable_battery_pct: float = 0.9
+    usable_battery_pct: Optional[float] = None
 ) -> dict:
     """
     Estimate vehicle range by repeating drive cycle until battery is depleted.
@@ -2150,7 +2246,8 @@ def estimate_range(
     Args:
         vehicle: Vehicle parameters including battery capacity
         cycle_filepath: Path to drive cycle CSV file (speed must be in m/s)
-        usable_battery_pct: Percentage of battery capacity that is usable (default 0.9 for 90%)
+        usable_battery_pct: Usable fraction of battery capacity (0-1).
+            Defaults to vehicle.usable_battery_pct.
     
     Returns:
         Dictionary with range estimation results:
@@ -2161,73 +2258,46 @@ def estimate_range(
             - cycles_completed: Number of full cycles completed
             - final_soc: Final state of charge (%)
     """
-    # Load the drive cycle (in m/s)
-    cycle = load_drive_cycle(cycle_filepath)
+    if usable_battery_pct is None:
+        usable_battery_pct = vehicle.usable_battery_pct / 100.0
     
-    # Calculate usable battery energy in Joules
     usable_battery_j = vehicle.battery_capacity * usable_battery_pct * 3.6e6  # kWh to J
+    cycle_energy_j, cycle_distance_m = _cycle_battery_energy_and_distance(
+        vehicle, load_drive_cycle(cycle_filepath)
+    )
     
-    # Run cycles until battery is depleted
-    total_distance_m = 0.0
-    total_energy_j = 0.0
-    cycles_completed = 0
+    # The last, partial cycle is prorated by energy
+    cycles = usable_battery_j / cycle_energy_j
+    total_distance_m = cycles * cycle_distance_m
     
-    while total_energy_j < usable_battery_j:
-        # Run one cycle
-        results = calculate_road_load(vehicle, cycle)
-        
-        # Get net energy for this cycle (at wheels)
-        # Account for drivetrain efficiency: battery energy = wheel energy / efficiency
-        cycle_energy_wheels_j = results.total_energy
-        # Separate traction and regen energy
-        dt = np.diff(results.time, prepend=0)
-        traction_energy_j = np.sum(np.where(results.power > 0, results.power * dt, 0))
-        regen_energy_j = np.sum(np.where(results.power < 0, -results.power * dt, 0))
-        
-        # Battery energy needed: traction losses / efficiency, regen already has efficiency applied
-        cycle_energy_battery_j = (traction_energy_j / vehicle.drivetrain_efficiency) + regen_energy_j
-        
-        # Check if we can complete this cycle
-        if total_energy_j + cycle_energy_battery_j <= usable_battery_j:
-            # Complete full cycle
-            total_energy_j += cycle_energy_battery_j
-            # Calculate distance for this cycle
-            dt = np.diff(results.time, prepend=0)
-            cycle_distance_m = np.sum(results.speed * dt)
-            total_distance_m += cycle_distance_m
-            cycles_completed += 1
-        else:
-            # Partial cycle - estimate remaining distance
-            remaining_energy_j = usable_battery_j - total_energy_j
-            fraction = remaining_energy_j / cycle_energy_battery_j
-            dt = np.diff(results.time, prepend=0)
-            cycle_distance_m = np.sum(results.speed * dt)
-            total_distance_m += cycle_distance_m * fraction
-            total_energy_j = usable_battery_j
-            break
-    
-    # Convert to useful units
-    range_miles = total_distance_m / 1609.34
-    range_km = total_distance_m / 1000.0
-    energy_kwh = total_energy_j / 3.6e6
-    energy_per_mile = energy_kwh / range_miles if range_miles > 0 else 0
-    energy_per_km = energy_kwh / range_km if range_km > 0 else 0
-    final_soc = (1 - usable_battery_pct) * 100  # Remaining unusable portion
-    
+    return {
+        **_bev_range_summary(total_distance_m, usable_battery_j, usable_battery_pct),
+        'cycles_completed': int(cycles)
+    }
+
+
+def _bev_range_summary(
+    distance_m: float,
+    energy_j: float,
+    usable_battery_pct: float
+) -> dict:
+    """Convert BEV range totals to the reported units."""
+    range_miles = distance_m / 1609.34
+    range_km = distance_m / 1000.0
+    energy_kwh = energy_j / 3.6e6
     return {
         'range_miles': range_miles,
         'range_km': range_km,
-        'energy_per_mile': energy_per_mile,
-        'energy_per_km': energy_per_km,
+        'energy_per_mile': energy_kwh / range_miles if range_miles > 0 else 0,
+        'energy_per_km': energy_kwh / range_km if range_km > 0 else 0,
         'energy_used_kwh': energy_kwh,
-        'cycles_completed': cycles_completed,
-        'final_soc': final_soc
+        'final_soc': (1 - usable_battery_pct) * 100  # Remaining unusable portion
     }
 
 
 def estimate_range_multi_cycle(
     vehicle: VehicleParams,
-    usable_battery_pct: float = 0.9
+    usable_battery_pct: Optional[float] = None
 ) -> dict:
     """
     Estimate vehicle range using EPA multi-cycle test.
@@ -2235,7 +2305,8 @@ def estimate_range_multi_cycle(
     
     Args:
         vehicle: Vehicle parameters including battery capacity
-        speed_unit: 'mps' or 'mph'
+        usable_battery_pct: Usable fraction of battery capacity (0-1).
+            Defaults to vehicle.usable_battery_pct.
         
     Returns:
         Dictionary with range estimation results:
@@ -2247,98 +2318,43 @@ def estimate_range_multi_cycle(
             - final_soc: Final state of charge (%)
             - cycle_breakdown: Details for each cycle type
     """
-    # Define the multi-cycle sequence
-    cycle_sequence = [
-        ('UDDS', 4),           # 4 city cycles
-        ('HWFET', 2),          # 2 highway cycles
-        ('constant_70mph', 2)  # 2 constant speed cycles
-    ]
+    if usable_battery_pct is None:
+        usable_battery_pct = vehicle.usable_battery_pct / 100.0
     
-    # Load all cycle files (all in m/s format)
-    cycles_data = {}
-    for cycle_name, _ in cycle_sequence:
-        filepath = os.path.join('drive_cycles', f'{cycle_name}.csv')
-        cycles_data[cycle_name] = load_drive_cycle(filepath)
+    cycle_totals = {
+        name: _cycle_battery_energy_and_distance(
+            vehicle, load_drive_cycle(os.path.join('drive_cycles', f'{name}.csv'))
+        )
+        for name, _ in MULTI_CYCLE_SEQUENCE
+    }
     
-    # Calculate usable battery energy in Joules
     usable_battery_j = vehicle.battery_capacity * usable_battery_pct * 3.6e6  # kWh to J
-    
-    # Track totals
+    remaining_j = usable_battery_j
     total_distance_m = 0.0
-    total_energy_j = 0.0
     total_multi_cycles = 0
     cycle_breakdown = {name: {'count': 0, 'distance_mi': 0, 'energy_kwh': 0} 
-                      for name, _ in cycle_sequence}
+                       for name, _ in MULTI_CYCLE_SEQUENCE}
     
-    # Run multi-cycle sequences until battery is depleted
-    while total_energy_j < usable_battery_j:
-        sequence_complete = True
-        
-        # Run through the entire sequence
-        for cycle_name, count in cycle_sequence:
-            cycle = cycles_data[cycle_name]
+    while remaining_j > 0:
+        for name in (n for n, count in MULTI_CYCLE_SEQUENCE for _ in range(count)):
+            cycle_energy_j, cycle_distance_m = cycle_totals[name]
+            fraction = min(1.0, remaining_j / cycle_energy_j)
             
-            for _ in range(count):
-                # Run one cycle
-                results = calculate_road_load(vehicle, cycle)
-                
-                # Account for drivetrain efficiency
-                dt = np.diff(results.time, prepend=0)
-                traction_energy_j = np.sum(np.where(results.power > 0, results.power * dt, 0))
-                regen_energy_j = np.sum(np.where(results.power < 0, -results.power * dt, 0))
-                cycle_energy_battery_j = (traction_energy_j / vehicle.drivetrain_efficiency) + regen_energy_j
-                
-                # Check if we can complete this cycle
-                if total_energy_j + cycle_energy_battery_j <= usable_battery_j:
-                    # Complete full cycle
-                    total_energy_j += cycle_energy_battery_j
-                    cycle_distance_m = np.sum(results.speed * dt)
-                    total_distance_m += cycle_distance_m
-                    
-                    # Update breakdown
-                    cycle_breakdown[cycle_name]['count'] += 1
-                    cycle_breakdown[cycle_name]['distance_mi'] += cycle_distance_m / 1609.34
-                    cycle_breakdown[cycle_name]['energy_kwh'] += cycle_energy_battery_j / 3.6e6
-                else:
-                    # Partial cycle - estimate remaining distance
-                    remaining_energy_j = usable_battery_j - total_energy_j
-                    fraction = remaining_energy_j / cycle_energy_battery_j
-                    dt = np.diff(results.time, prepend=0)
-                    cycle_distance_m = np.sum(results.speed * dt)
-                    total_distance_m += cycle_distance_m * fraction
-                    total_energy_j = usable_battery_j
-                    
-                    # Update breakdown for partial cycle
-                    cycle_breakdown[cycle_name]['distance_mi'] += (cycle_distance_m / 1609.34) * fraction
-                    cycle_breakdown[cycle_name]['energy_kwh'] += (cycle_energy_j / 3.6e6) * fraction
-                    
-                    sequence_complete = False
-                    break
+            total_distance_m += cycle_distance_m * fraction
+            cycle_breakdown[name]['distance_mi'] += cycle_distance_m * fraction / 1609.34
+            cycle_breakdown[name]['energy_kwh'] += cycle_energy_j * fraction / 3.6e6
             
-            if not sequence_complete:
+            if fraction < 1.0:
+                remaining_j = 0.0
                 break
-        
-        if sequence_complete:
-            total_multi_cycles += 1
+            cycle_breakdown[name]['count'] += 1
+            remaining_j -= cycle_energy_j
         else:
-            break
-    
-    # Convert to useful units
-    range_miles = total_distance_m / 1609.34
-    range_km = total_distance_m / 1000.0
-    energy_kwh = total_energy_j / 3.6e6
-    energy_per_mile = energy_kwh / range_miles if range_miles > 0 else 0
-    energy_per_km = energy_kwh / range_km if range_km > 0 else 0
-    final_soc = (1 - usable_battery_pct) * 100  # Remaining unusable portion
+            total_multi_cycles += 1
     
     return {
-        'range_miles': range_miles,
-        'range_km': range_km,
-        'energy_per_mile': energy_per_mile,
-        'energy_per_km': energy_per_km,
-        'energy_used_kwh': energy_kwh,
+        **_bev_range_summary(total_distance_m, usable_battery_j, usable_battery_pct),
         'total_cycles': total_multi_cycles,
-        'final_soc': final_soc,
         'cycle_breakdown': cycle_breakdown
     }
 
@@ -2437,6 +2453,154 @@ class EREVResults:
     failure_reason: str = ""
 
 
+@dataclass
+class _ErevStep:
+    """Outcome of one timestep of the EREV powertrain."""
+    fraction: float  # share of the step's distance covered (<1 = out of energy)
+    duration: float  # seconds; longer than the cycle's step when power-limited
+    generator_w: float  # average generator output while driving this step
+    shortfall_w: float  # demand that battery and generator could not meet
+
+
+class _ErevPowertrain:
+    """
+    Battery, generator and fuel state for an EREV.
+    
+    Every EREV simulation steps through this class, so they share one energy balance:
+        fuel energy + battery energy = electrical demand + charging losses
+    
+    Power is measured on the electrical bus. The generator and the battery both
+    feed the motor, so both pay drivetrain losses.
+    
+    SOC is a percentage of total battery capacity. The bottom
+    (100 - usable_battery_pct)% is reserved.
+    """
+    
+    GASOLINE_DENSITY_G_PER_GALLON = 2834.0
+    
+    def __init__(self, vehicle: VehicleParams, starting_soc: float, load_following: bool):
+        """
+        Args:
+            vehicle: Vehicle parameters with EREV fields set
+            starting_soc: Initial state of charge (%)
+            load_following: If True, 'blended' mode also assists on high demand and
+                'hold' mode matches demand. If False, the generator only runs at
+                full power.
+        """
+        self.vehicle = vehicle
+        self.load_following = load_following
+        
+        self.capacity_j = vehicle.battery_capacity * 3.6e6
+        self.soc = min(max(starting_soc, 0.0), 100.0)
+        self.starting_soc = self.soc
+        reserve_pct = max(0.0, 100.0 - vehicle.usable_battery_pct)
+        # Allow starting below the reserve without clamping upward
+        self.min_soc = min(self.soc, reserve_pct)
+        
+        # Convert customer-visible SOC thresholds to absolute SOC
+        # (customer sees 0% at the reserve and 100% at 100% absolute)
+        self.sustain_on_pct = reserve_pct + vehicle.usable_battery_pct * vehicle.soc_sustain_pct / 100.0
+        self.sustain_off_pct = min(100.0, self.sustain_on_pct + 2.0)
+        self.blended_pct = reserve_pct + vehicle.usable_battery_pct * vehicle.soc_blended_threshold_pct / 100.0
+        self.generator_latched = False
+        
+        self.generator_max_w = vehicle.generator_power_kw * 1000.0
+        # BSFC in g/kWh -> gallons per Joule of generator output
+        self.gallons_per_j = vehicle.bsfc_g_kwh / 3.6e6 / self.GASOLINE_DENSITY_G_PER_GALLON
+        self.fuel_gallons = vehicle.fuel_tank_gallons
+        self.generator_energy_j = 0.0
+    
+    @property
+    def battery_energy_used_j(self) -> float:
+        """Net energy taken from the battery since the start."""
+        return (self.starting_soc - self.soc) / 100.0 * self.capacity_j
+    
+    @property
+    def fuel_used_gallons(self) -> float:
+        return self.vehicle.fuel_tank_gallons - self.fuel_gallons
+    
+    def _generator_command_w(self, demand_w: float) -> float:
+        """Generator output requested by the operating mode for a positive demand."""
+        mode = self.vehicle.erev_mode
+        
+        if mode == 'charge_depleting':
+            # Latch on below the sustain threshold; release after recovering a small band
+            if self.generator_latched:
+                self.generator_latched = self.soc < self.sustain_off_pct
+            else:
+                self.generator_latched = self.soc <= self.sustain_on_pct
+            return self.generator_max_w if self.generator_latched else 0.0
+        
+        if mode == 'blended':
+            if self.soc <= self.blended_pct:
+                return self.generator_max_w
+            if self.load_following and demand_w > self.generator_max_w * 0.8:
+                return min(demand_w * 0.5, self.generator_max_w)
+            return 0.0
+        
+        if mode == 'hold':
+            return min(demand_w, self.generator_max_w) if self.load_following else self.generator_max_w
+        
+        return 0.0
+    
+    def step(self, demand_w: float, dt: float) -> _ErevStep:
+        """
+        Advance one timestep.
+        
+        If battery and generator together can't meet the demand, the vehicle slows
+        down: the step takes as long as the generator needs to supply its energy.
+        That energy is not reduced for the lower speed, so range is conservative.
+        
+        Args:
+            demand_w: Electrical power demand (negative = regen into the battery)
+            dt: Timestep in seconds
+        """
+        if demand_w <= 0:
+            self._charge(-demand_w * dt)
+            return _ErevStep(1.0, dt, 0.0, 0.0)
+        if dt <= 0:
+            return _ErevStep(1.0, dt, 0.0, 0.0)
+        
+        demand_j = demand_w * dt
+        battery_j = max(0.0, self.soc - self.min_soc) / 100.0 * self.capacity_j
+        fuel_j = self.fuel_gallons / self.gallons_per_j if self.generator_max_w > 0 else 0.0
+        
+        generator_j = min(self._generator_command_w(demand_w) * dt, fuel_j)
+        if generator_j + battery_j < demand_j:
+            # Battery is at its floor: the generator has to give all it can
+            generator_j = min(self.generator_max_w * dt, fuel_j)
+        
+        duration = dt
+        fraction = 1.0
+        shortfall_j = max(0.0, demand_j - generator_j - battery_j)
+        if shortfall_j > 1e-6:
+            extra_j = min(shortfall_j, fuel_j - generator_j)
+            if extra_j > 0:
+                duration += extra_j / self.generator_max_w
+                generator_j += extra_j
+            if extra_j < shortfall_j:
+                fraction = (generator_j + battery_j) / demand_j  # out of energy
+        
+        delivered_j = demand_j * fraction
+        if generator_j > delivered_j:
+            stored_j = self._charge((generator_j - delivered_j) * self.vehicle.regen_efficiency)
+            # A full battery takes no more charge, so the generator throttles back
+            generator_j = delivered_j + stored_j / self.vehicle.regen_efficiency
+        else:
+            self.soc -= (delivered_j - generator_j) / self.capacity_j * 100.0
+            self.soc = max(self.soc, self.min_soc)
+        
+        self.fuel_gallons = max(0.0, self.fuel_gallons - generator_j * self.gallons_per_j)
+        self.generator_energy_j += generator_j
+        return _ErevStep(fraction, duration, generator_j / duration, shortfall_j / dt)
+    
+    def _charge(self, energy_j: float) -> float:
+        """Store energy in the battery, up to full. Returns the energy stored."""
+        stored_j = min(energy_j, (100.0 - self.soc) / 100.0 * self.capacity_j)
+        self.soc += stored_j / self.capacity_j * 100.0
+        return stored_j
+
+
 def simulate_erev(
     vehicle: VehicleParams,
     cycle_filepath: str,
@@ -2459,210 +2623,72 @@ def simulate_erev(
         starting_soc: Initial state of charge (%)
     
     Returns:
-        EREVResults with comprehensive simulation data
+        EREVResults with comprehensive simulation data. If the vehicle runs out of
+        both battery and fuel, the traces end where it stops.
     """
-    # Load and run the base simulation to get power demand at each timestep
     if precomputed_results is not None:
         results = precomputed_results
     else:
-        # load_drive_cycle expects m/s. If speed_unit is mph, we might need conversion, 
-        # but load_drive_cycle doesn't support it yet. 
-        # Assuming input files are m/s for now as per load_drive_cycle docstring.
-        cycle = load_drive_cycle(cycle_filepath)
-        results = calculate_road_load(vehicle, cycle)
+        results = calculate_road_load(vehicle, load_drive_cycle(cycle_filepath, speed_unit))
     
-    # Extract time-series data
-    time = results.time
-    power_demand_w = results.power  # Positive = traction, negative = regen
-    speed = results.speed
-    n = len(time)
+    demand = electrical_power(vehicle, results.power)
+    dt = np.diff(results.time, prepend=0)
+    powertrain = _ErevPowertrain(vehicle, starting_soc, load_following=True)
     
-    # Calculate timestep durations
-    dt = np.diff(time, prepend=0)
-    
-    # Battery parameters
-    usable_capacity_kwh = vehicle.battery_capacity * (vehicle.usable_battery_pct / 100.0)
-    usable_capacity_j = usable_capacity_kwh * 3.6e6
-    # Allow starting below the nominal minimum without clamping upward, but never above 100 or below 0
-    starting_soc = min(max(starting_soc, 0.0), 100.0)
-    min_soc_limit = max(0.0, 100.0 - vehicle.usable_battery_pct)  # nominal floor from usable window
-    min_soc = min(starting_soc, min_soc_limit)
-    
-    # Generator parameters
-    generator_power_w = vehicle.generator_power_kw * 1000.0
-    
-    # Fuel parameters (BSFC: grams per kWh)
-    # Convert to gallons per Joule: g/kWh -> g/J -> gallons/J
-    # gasoline density ~2834 g/gallon
-    gasoline_density_g_per_gallon = 2834.0
-    bsfc_g_per_j = vehicle.bsfc_g_kwh / 3.6e6  # g/kWh to g/J
-    fuel_consumption_gal_per_j = bsfc_g_per_j / gasoline_density_g_per_gallon
-    
-    # Initialize state
-    current_soc = starting_soc
-    fuel_remaining_gallons = vehicle.fuel_tank_gallons
-
-    # Convert customer-visible SOC thresholds to absolute SOC
-    # Customer sees 0% at min_soc_limit, 100% at 100% absolute
-    # So threshold_absolute = min_soc_limit + (usable_battery_pct * threshold_customer / 100)
-    sustain_on_pct = min_soc_limit + (vehicle.usable_battery_pct * vehicle.soc_sustain_pct / 100.0)
-    sustain_off_pct = min(100.0, sustain_on_pct + 2.0)
-    blended_threshold_absolute = min_soc_limit + (vehicle.usable_battery_pct * vehicle.soc_blended_threshold_pct / 100.0)
-    generator_on = False
-    
-    # Tracking arrays and counters
-    soc_timeline = np.zeros(n)
-    generator_output_trace = np.zeros(n)
-    generator_on_trace = np.zeros(n)
-    fuel_remaining_trace = np.zeros(n)
-    distance_miles_trace = np.zeros(n)
-    time_trace = np.zeros(n)
+    soc_timeline = []
+    generator_output_trace = []
+    fuel_remaining_trace = []
+    distance_miles_trace = []
+    time_trace = []
     ev_distance_m = 0.0
     generator_distance_m = 0.0
     generator_runtime_s = 0.0
-    generator_energy_j = 0.0
-    battery_energy_used_j = 0.0
-    
-    power_deficit_events = []
-    min_soc_reached = starting_soc
-    max_soc_reached = starting_soc
-    cumulative_distance_m = 0.0
     cumulative_time = 0.0
+    power_deficit_events = []
+    ran_out_of_energy = False
     
-    # Simulation loop
-    for i in range(n):
-        soc_timeline[i] = current_soc
-        min_soc_reached = min(min_soc_reached, current_soc)
-        max_soc_reached = max(max_soc_reached, current_soc)
-        fuel_remaining_trace[i] = fuel_remaining_gallons
-        distance_miles_trace[i] = cumulative_distance_m / 1609.34
-        time_trace[i] = cumulative_time
+    for i in range(len(demand)):
+        # Traces hold the state at the start of each step
+        soc_timeline.append(powertrain.soc)
+        fuel_remaining_trace.append(powertrain.fuel_gallons)
+        distance_miles_trace.append((ev_distance_m + generator_distance_m) / 1609.34)
+        time_trace.append(cumulative_time)
         
-        demand_w = power_demand_w[i]
-        step_dt = dt[i]
-        distance_this_step = speed[i] * step_dt
-        cumulative_distance_m += distance_this_step
-        cumulative_time += step_dt
+        step = powertrain.step(demand[i], dt[i])
+        distance_m = results.speed[i] * dt[i] * step.fraction
+        cumulative_time += step.duration
+        generator_output_trace.append(step.generator_w / 1000.0)
         
-        # Determine if generator should run based on mode
-        generator_active = False
-        generator_output_w = 0.0
+        if step.generator_w > 0:
+            generator_distance_m += distance_m
+            generator_runtime_s += step.duration
+        else:
+            ev_distance_m += distance_m
         
-        if vehicle.erev_mode == 'charge_depleting':
-            # Latch generator on once below sustain threshold; turn off after recovering a small band above
-            if generator_on:
-                if current_soc >= sustain_off_pct or fuel_remaining_gallons <= 0:
-                    generator_on = False
-            else:
-                if current_soc <= sustain_on_pct and fuel_remaining_gallons > 0:
-                    generator_on = True
-
-            if generator_on:
-                generator_active = True
-                generator_output_w = generator_power_w
-                
-        elif vehicle.erev_mode == 'blended':
-            # Generator assists when:
-            # 1. SOC is below blended threshold, OR
-            # 2. Power demand exceeds what battery can reasonably provide
-            if fuel_remaining_gallons > 0:
-                if current_soc <= blended_threshold_absolute:
-                    generator_active = True
-                    generator_output_w = generator_power_w
-                elif demand_w > 0 and demand_w > generator_power_w * 0.8:
-                    # High power demand - blend generator with battery
-                    generator_active = True
-                    generator_output_w = min(demand_w * 0.5, generator_power_w)
-                    
-        elif vehicle.erev_mode == 'hold':
-            # Generator runs whenever there's positive power demand
-            if demand_w > 0 and fuel_remaining_gallons > 0:
-                generator_active = True
-                # Try to provide all needed power from generator
-                generator_output_w = min(demand_w, generator_power_w)
-        
-        # Calculate power split
-        if demand_w > 0:  # Traction
-            # Generator provides what it can
-            power_from_generator = generator_output_w if generator_active else 0.0
-            # Battery provides the rest
-            power_from_battery = demand_w - power_from_generator
-            
-            # Check for power deficit
-            # If battery is depleted, we are limited to generator power
-            available_power = float('inf')
-            if current_soc <= min_soc:
-                available_power = generator_power_w
-            
-            if demand_w > available_power:
-                deficit_kw = (demand_w - available_power) / 1000.0
-                power_deficit_events.append({
-                    'time': time[i],
-                    'demand_kw': demand_w / 1000.0,
-                    'available_kw': available_power / 1000.0,
-                    'deficit_kw': deficit_kw
-                })
-            
-            # Update battery SOC - account for drivetrain efficiency losses
-            # Battery must supply power_from_battery / drivetrain_efficiency
-            battery_energy_j = (power_from_battery / vehicle.drivetrain_efficiency) * step_dt
-            soc_change = (battery_energy_j / usable_capacity_j) * 100.0
-            current_soc -= soc_change
-            current_soc = max(current_soc, min_soc)
-            battery_energy_used_j += battery_energy_j
-            
-            # Update generator fuel consumption
-            if generator_active and power_from_generator > 0:
-                generator_energy_this_step_j = power_from_generator * step_dt
-                fuel_used_this_step = generator_energy_this_step_j * fuel_consumption_gal_per_j
-                fuel_remaining_gallons -= fuel_used_this_step
-                fuel_remaining_gallons = max(fuel_remaining_gallons, 0)
-                generator_energy_j += generator_energy_this_step_j
-                generator_runtime_s += step_dt
-                generator_distance_m += distance_this_step
-                generator_output_trace[i] = power_from_generator / 1000.0
-                generator_on_trace[i] = 1
-            else:
-                ev_distance_m += distance_this_step
-                generator_output_trace[i] = 0.0
-                generator_on_trace[i] = 0
-                
-        else:  # Regenerative braking
-            # Regen goes to battery (already accounted for in power value from calculate_road_load)
-            regen_energy_j = abs(demand_w) * step_dt
-            soc_change = (regen_energy_j / usable_capacity_j) * 100.0
-            current_soc += soc_change
-            current_soc = min(current_soc, 100.0)
-            ev_distance_m += distance_this_step  # Still EV driving during regen
-            generator_output_trace[i] = 0.0
-            generator_on_trace[i] = 0
+        if step.shortfall_w > 0:
+            power_deficit_events.append({
+                'time': results.time[i],
+                'demand_kw': demand[i] / 1000.0,
+                'available_kw': (demand[i] - step.shortfall_w) / 1000.0,
+                'deficit_kw': step.shortfall_w / 1000.0
+            })
+        if step.fraction < 1.0:
+            ran_out_of_energy = True
+            break
     
-    # Calculate totals
     total_distance_miles = (ev_distance_m + generator_distance_m) / 1609.34
-    ev_only_miles = ev_distance_m / 1609.34
-    generator_miles = generator_distance_m / 1609.34
+    battery_energy_used_kwh = powertrain.battery_energy_used_j / 3.6e6
+    kwh_per_mile, mpge = _erev_efficiency(
+        total_distance_miles, battery_energy_used_kwh, powertrain.fuel_used_gallons
+    )
     
-    battery_energy_used_kwh = battery_energy_used_j / 3.6e6
-    fuel_used_gallons = vehicle.fuel_tank_gallons - fuel_remaining_gallons
-    generator_energy_kwh = generator_energy_j / 3.6e6
-    
-    # Calculate efficiency metrics
-    total_energy_kwh = battery_energy_used_kwh + (fuel_used_gallons * GASOLINE_ENERGY_KWH_PER_GALLON)
-    kwh_per_mile = total_energy_kwh / total_distance_miles if total_distance_miles > 0 else 0
-    
-    # MPGe: miles per 33.7 kWh equivalent
-    mpge = total_distance_miles / (total_energy_kwh / 33.7) if total_energy_kwh > 0 else 0
-    
-    # Power deficit summary
-    power_deficit_count = len(power_deficit_events)
     max_power_deficit_kw = max([e['deficit_kw'] for e in power_deficit_events], default=0.0)
-    
-    # Determine failure status
-    cycle_failed = False
     failure_reason = ""
-    
-    if power_deficit_count > 0:
-        cycle_failed = True
+    if ran_out_of_energy:
+        failure_reason = (
+            f"Battery and fuel were both used up after {total_distance_miles:.1f} miles."
+        )
+    elif power_deficit_events:
         failure_reason = (
             f"Power demand exceeded available power (Generator + Battery) "
             f"while SOC was depleted. Max deficit: {max_power_deficit_kw:.1f} kW. "
@@ -2671,30 +2697,160 @@ def simulate_erev(
     
     return EREVResults(
         total_distance_miles=total_distance_miles,
-        ev_only_miles=ev_only_miles,
-        generator_miles=generator_miles,
+        ev_only_miles=ev_distance_m / 1609.34,
+        generator_miles=generator_distance_m / 1609.34,
         battery_energy_used_kwh=battery_energy_used_kwh,
-        fuel_used_gallons=fuel_used_gallons,
-        starting_soc=starting_soc,
-        final_soc=current_soc,
-        min_soc=min_soc_reached,
-        max_soc=max_soc_reached,
-        soc_timeline=soc_timeline,
+        fuel_used_gallons=powertrain.fuel_used_gallons,
+        starting_soc=powertrain.starting_soc,
+        final_soc=powertrain.soc,
+        min_soc=min(soc_timeline + [powertrain.soc]),
+        max_soc=max(soc_timeline + [powertrain.soc]),
+        soc_timeline=np.array(soc_timeline),
         generator_runtime_seconds=generator_runtime_s,
-        generator_energy_kwh=generator_energy_kwh,
-        power_deficit_count=power_deficit_count,
+        generator_energy_kwh=powertrain.generator_energy_j / 3.6e6,
+        power_deficit_count=len(power_deficit_events),
         max_power_deficit_kw=max_power_deficit_kw,
         power_deficit_events=power_deficit_events,
         mpge=mpge,
         kwh_per_mile=kwh_per_mile,
-        generator_output_kw=generator_output_trace,
-        generator_on_flags=generator_on_trace,
-        fuel_remaining_gal=fuel_remaining_trace,
-        distance_miles_trace=distance_miles_trace,
-        time_trace=time_trace,
-        cycle_failed=cycle_failed,
+        generator_output_kw=np.array(generator_output_trace),
+        generator_on_flags=(np.array(generator_output_trace) > 0).astype(int),
+        fuel_remaining_gal=np.array(fuel_remaining_trace),
+        distance_miles_trace=np.array(distance_miles_trace),
+        time_trace=np.array(time_trace),
+        cycle_failed=bool(power_deficit_events),
         failure_reason=failure_reason
     )
+
+
+def _erev_efficiency(
+    distance_miles: float,
+    battery_energy_kwh: float,
+    fuel_gallons: float
+) -> Tuple[float, float]:
+    """Return (kWh per mile, MPGe) from net battery energy plus fuel energy."""
+    total_energy_kwh = battery_energy_kwh + fuel_gallons * GASOLINE_ENERGY_KWH_PER_GALLON
+    if distance_miles <= 0 or total_energy_kwh <= 0:
+        return 0.0, 0.0
+    kwh_per_mile = total_energy_kwh / distance_miles
+    return kwh_per_mile, GASOLINE_ENERGY_KWH_PER_GALLON / kwh_per_mile
+
+
+def _estimate_erev_range(
+    vehicle: VehicleParams,
+    cycles: List[Tuple[str, List[DriveCyclePoint]]],
+    starting_soc: float
+) -> dict:
+    """Repeat a list of named cycles until both battery and fuel are used up."""
+    loads = {}
+    for name, cycle in cycles:
+        if name not in loads:
+            results = calculate_road_load(vehicle, cycle)
+            dt = np.diff(results.time, prepend=0)
+            loads[name] = (electrical_power(vehicle, results.power), results.speed * dt, dt)
+    
+    powertrain = _ErevPowertrain(vehicle, starting_soc, load_following=False)
+    soc_trace = []
+    generator_output_trace = []
+    fuel_remaining_trace = []
+    distance_miles_trace = []
+    time_trace = []
+    cycle_breakdown = {name: {'count': 0, 'distance_mi': 0, 'energy_kwh': 0} for name in loads}
+    
+    distance_m = 0.0
+    power_limited_m = 0.0
+    cumulative_time = 0.0
+    sequences_completed = 0
+    ev_distance_m = None  # set when the generator first starts
+    ev_battery_energy_j = None
+    out_of_energy = False
+    
+    max_sequences = 1000  # Safety limit
+    while not out_of_energy and sequences_completed < max_sequences:
+        sequence_start = (powertrain.soc, powertrain.fuel_gallons)
+        
+        for name, _ in cycles:
+            demand, distances, dt = loads[name]
+            cycle_start_m = distance_m
+            cycle_start_battery_j = powertrain.battery_energy_used_j
+            cycle_start_fuel = powertrain.fuel_gallons
+            
+            for i in range(len(demand)):
+                battery_before_j = powertrain.battery_energy_used_j
+                step = powertrain.step(demand[i], dt[i])
+                
+                if step.generator_w > 0 and ev_distance_m is None:
+                    ev_distance_m = distance_m
+                    ev_battery_energy_j = battery_before_j
+                
+                step_distance_m = distances[i] * step.fraction
+                distance_m += step_distance_m
+                if step.duration > dt[i]:
+                    power_limited_m += step_distance_m
+                cumulative_time += step.duration
+                
+                soc_trace.append(powertrain.soc)
+                generator_output_trace.append(step.generator_w / 1000.0)
+                fuel_remaining_trace.append(powertrain.fuel_gallons)
+                distance_miles_trace.append(distance_m / 1609.34)
+                time_trace.append(cumulative_time)
+                
+                if step.fraction < 1.0:
+                    out_of_energy = True
+                    break
+            
+            breakdown = cycle_breakdown[name]
+            breakdown['distance_mi'] += (distance_m - cycle_start_m) / 1609.34
+            breakdown['energy_kwh'] += (
+                (powertrain.battery_energy_used_j - cycle_start_battery_j) / 3.6e6
+                + (cycle_start_fuel - powertrain.fuel_gallons) * GASOLINE_ENERGY_KWH_PER_GALLON
+            )
+            if out_of_energy:
+                break
+            breakdown['count'] += 1
+        else:
+            sequences_completed += 1
+            if powertrain.soc >= sequence_start[0] and powertrain.fuel_gallons >= sequence_start[1]:
+                raise ValueError(
+                    "This drive cycle recovers at least as much energy as it uses, "
+                    "so repeating it never drains the vehicle."
+                )
+    
+    if ev_distance_m is None:  # Generator never started
+        ev_distance_m = distance_m
+        ev_battery_energy_j = powertrain.battery_energy_used_j
+    
+    range_miles = distance_m / 1609.34
+    ev_only_miles = ev_distance_m / 1609.34
+    battery_energy_kwh = powertrain.battery_energy_used_j / 3.6e6
+    kwh_per_mile, mpge = _erev_efficiency(
+        range_miles, battery_energy_kwh, powertrain.fuel_used_gallons
+    )
+    
+    return {
+        'range_miles': range_miles,
+        'range_km': distance_m / 1000.0,
+        # EV range = miles before the generator first starts; generator range = the rest
+        'ev_only_miles': ev_only_miles,
+        'generator_miles': range_miles - ev_only_miles,
+        'initial_ev_range_miles': ev_only_miles,
+        'ev_battery_energy_kwh': ev_battery_energy_j / 3.6e6,
+        # Miles driven below the cycle's speed because power ran short
+        'power_limited_miles': power_limited_m / 1609.34,
+        'battery_energy_kwh': battery_energy_kwh,
+        'fuel_used_gallons': powertrain.fuel_used_gallons,
+        'final_soc': powertrain.soc,
+        'cycles_completed': sequences_completed,
+        'mpge': mpge,
+        'kwh_per_mile': kwh_per_mile,
+        'cycle_breakdown': cycle_breakdown,
+        'soc_trace': np.array(soc_trace),
+        'generator_output_kw': np.array(generator_output_trace),
+        'generator_on_flags': (np.array(generator_output_trace) > 0).astype(int),
+        'fuel_remaining_gal': np.array(fuel_remaining_trace),
+        'distance_miles_trace': np.array(distance_miles_trace),
+        'time_trace': np.array(time_trace)
+    }
 
 
 def estimate_erev_range(
@@ -2705,6 +2861,9 @@ def estimate_erev_range(
     """
     Estimate total range for EREV by running cycles until both battery and fuel are depleted.
     
+    When the battery is empty and the generator can't meet the demand, the vehicle
+    slows down and the miles are reported as 'power_limited_miles'.
+    
     Args:
         vehicle: Vehicle parameters with EREV fields set
         cycle_filepath: Path to drive cycle CSV file (speed must be in m/s)
@@ -2713,247 +2872,11 @@ def estimate_erev_range(
     Returns:
         Dictionary with range estimation results
     """
-    # Load the drive cycle (in m/s)
-    cycle = load_drive_cycle(cycle_filepath)
-    
-    # Battery parameters
-    usable_capacity_kwh = vehicle.battery_capacity * (vehicle.usable_battery_pct / 100.0)
-    usable_capacity_j = usable_capacity_kwh * 3.6e6
-    starting_soc = min(max(starting_soc, 0.0), 100.0)
-    min_soc_limit = max(0.0, 100.0 - vehicle.usable_battery_pct)
-    min_soc = min(starting_soc, min_soc_limit)
-    
-    # Generator/fuel parameters
-    generator_power_w = vehicle.generator_power_kw * 1000.0
-    gasoline_density_g_per_gallon = 2834.0
-    bsfc_g_per_j = vehicle.bsfc_g_kwh / 3.6e6
-    fuel_consumption_gal_per_j = bsfc_g_per_j / gasoline_density_g_per_gallon
-    
-    # Initialize state
-    current_soc = starting_soc
-    fuel_remaining_gallons = vehicle.fuel_tank_gallons
-
-    # Convert customer-visible SOC thresholds to absolute SOC
-    sustain_on_pct = min_soc_limit + (vehicle.usable_battery_pct * vehicle.soc_sustain_pct / 100.0)
-    sustain_off_pct = min(100.0, sustain_on_pct + 2.0)
-    blended_threshold_absolute = min_soc_limit + (vehicle.usable_battery_pct * vehicle.soc_blended_threshold_pct / 100.0)
-    generator_on = False
-    
-    # Tracking
-    total_distance_m = 0.0
-    ev_distance_m = 0.0
-    generator_distance_m = 0.0
-    total_fuel_used = 0.0
-    total_battery_energy_j = 0.0
-    cycles_completed = 0
-    soc_trace = []
-    generator_output_trace = []
-    generator_on_trace = []
-    fuel_remaining_trace = []
-    distance_miles_trace = []
-    time_trace = []
-    cumulative_distance_m = 0.0
-    cumulative_time = 0.0
-    
-    # Track initial EV range (distance until generator first turns on)
-    initial_ev_range_m = 0.0
-    generator_has_started = False
-    
-    # Run until both battery and fuel are depleted
-    max_cycles = 1000  # Safety limit
-    while cycles_completed < max_cycles:
-        # Check if we can continue
-        if current_soc <= min_soc and fuel_remaining_gallons <= 0:
-            break
-        
-        # Run one cycle
-        results = calculate_road_load(vehicle, cycle)
-        time = results.time
-        power_demand_w = results.power
-        speed = results.speed
-        dt = np.diff(time, prepend=0)
-        
-        cycle_complete = True
-        
-        for i in range(len(time)):
-            demand_w = power_demand_w[i]
-            step_dt = dt[i]
-            distance_this_step = speed[i] * step_dt
-            cumulative_distance_m += distance_this_step
-            cumulative_time += step_dt
-            
-            # Determine generator activity
-            generator_active = False
-            generator_output_w = 0.0
-            
-            if vehicle.erev_mode == 'charge_depleting':
-                # Once battery is depleted, generator stays on until fuel runs out
-                if current_soc <= min_soc:
-                    if fuel_remaining_gallons > 0:
-                        generator_on = True
-                else:
-                    # Normal charge-sustaining behavior
-                    if generator_on:
-                        if current_soc >= sustain_off_pct or fuel_remaining_gallons <= 0:
-                            generator_on = False
-                    else:
-                        if current_soc <= sustain_on_pct and fuel_remaining_gallons > 0:
-                            generator_on = True
-
-                if generator_on:
-                    generator_active = True
-                    generator_output_w = generator_power_w
-            elif vehicle.erev_mode == 'blended':
-                if fuel_remaining_gallons > 0 and current_soc <= blended_threshold_absolute:
-                    generator_active = True
-                    generator_output_w = generator_power_w
-            elif vehicle.erev_mode == 'hold':
-                # In hold mode, generator runs at full power whenever there's demand
-                # Excess power charges the battery (or goes to battery if demand exceeds generator)
-                if demand_w > 0 and fuel_remaining_gallons > 0:
-                    generator_active = True
-                    generator_output_w = generator_power_w  # Always run at full power for efficiency
-            
-            # Capture initial EV range
-            if generator_active and not generator_has_started:
-                generator_has_started = True
-                initial_ev_range_m = cumulative_distance_m - distance_this_step
-            
-            if demand_w > 0:  # Traction
-                power_from_generator = generator_output_w if generator_active else 0.0
-                power_from_battery = max(0, demand_w - power_from_generator)
-                
-                # Calculate excess generator power for charging (hold mode)
-                excess_generator_power = 0.0
-                if generator_active and power_from_generator > demand_w:
-                    excess_generator_power = power_from_generator - demand_w
-                    power_from_generator = demand_w  # Generator only provides what's needed for propulsion
-                
-                # Check if we can continue
-                if current_soc <= min_soc and fuel_remaining_gallons <= 0:
-                    # Both battery and fuel depleted - vehicle stops
-                    cycle_complete = False
-                    break
-                elif current_soc <= min_soc and power_from_battery > 0:
-                    # Battery depleted but generator has fuel
-                    # Vehicle can only use generator power (reduced performance mode)
-                    if generator_active and fuel_remaining_gallons > 0:
-                        # Continue with generator power only
-                        power_from_battery = 0
-                        # If demand exceeds generator capacity, vehicle operates at reduced power
-                    else:
-                        # No generator available, can't continue
-                        cycle_complete = False
-                        break
-                
-                # Determine which power source is primary for distance tracking
-                # If generator is providing ANY power, count as generator miles
-                using_generator = generator_active and (power_from_generator > 0 or excess_generator_power > 0)
-                
-                # Update battery - discharge for propulsion (account for drivetrain efficiency)
-                if power_from_battery > 0 and current_soc > min_soc:
-                    battery_energy_j = (power_from_battery / vehicle.drivetrain_efficiency) * step_dt
-                    soc_change = (battery_energy_j / usable_capacity_j) * 100.0
-                    current_soc -= soc_change
-                    current_soc = max(current_soc, min_soc)
-                    total_battery_energy_j += battery_energy_j
-                
-                # Update battery - charge from excess generator power
-                if excess_generator_power > 0 and current_soc < 100.0:
-                    charge_energy_j = excess_generator_power * step_dt * vehicle.regen_efficiency
-                    soc_change = (charge_energy_j / usable_capacity_j) * 100.0
-                    current_soc += soc_change
-                    current_soc = min(current_soc, 100.0)
-                
-                # Update fuel - generator consumes fuel for all its output (propulsion + charging)
-                if using_generator:
-                    generator_energy_j = generator_output_w * step_dt  # Total generator output
-                    fuel_used = generator_energy_j * fuel_consumption_gal_per_j
-                    fuel_remaining_gallons -= fuel_used
-                    fuel_remaining_gallons = max(fuel_remaining_gallons, 0)
-                    total_fuel_used += fuel_used
-                    generator_distance_m += distance_this_step
-                    generator_output_trace.append(generator_output_w / 1000.0)
-                    generator_on_trace.append(1)
-                else:
-                    ev_distance_m += distance_this_step
-                    generator_output_trace.append(0.0)
-                    generator_on_trace.append(0)
-                    
-                total_distance_m += distance_this_step
-                
-            else:  # Regen
-                regen_energy_j = abs(demand_w) * step_dt
-                soc_change = (regen_energy_j / usable_capacity_j) * 100.0
-                current_soc += soc_change
-                current_soc = min(current_soc, 100.0)
-                ev_distance_m += distance_this_step
-                total_distance_m += distance_this_step
-                generator_output_trace.append(0.0)
-                generator_on_trace.append(0)
-
-            soc_trace.append(current_soc)
-            fuel_remaining_trace.append(fuel_remaining_gallons)
-            distance_miles_trace.append(cumulative_distance_m / 1609.34)
-            time_trace.append(cumulative_time)
-        
-        if cycle_complete:
-            cycles_completed += 1
-        else:
-            break
-    
-    # Calculate results
-    total_distance_miles = total_distance_m / 1609.34
-    
-    # Determine EV vs Generator miles based on mode
-    # EV Range = miles traveled on battery alone (before generator starts)
-    # Generator Range = all miles after generator starts (supplemental range from fuel)
-    if generator_has_started:
-        if vehicle.erev_mode == 'charge_depleting':
-            # In CD mode, EV miles is the initial range before generator starts
-            # Generator miles is everything after (Charge Sustaining)
-            ev_only_miles = initial_ev_range_m / 1609.34
-            generator_miles = total_distance_miles - ev_only_miles
-        elif vehicle.erev_mode == 'hold':
-            # In Hold mode, generator runs from start
-            ev_only_miles = 0.0
-            generator_miles = total_distance_miles
-        else:
-            # Blended mode - same logic: EV miles before generator, generator miles after
-            ev_only_miles = initial_ev_range_m / 1609.34
-            generator_miles = total_distance_miles - ev_only_miles
-    else:
-        # Generator never started
-        ev_only_miles = total_distance_miles
-        generator_miles = 0.0
-
-    initial_ev_range_miles = initial_ev_range_m / 1609.34
-    battery_energy_kwh = total_battery_energy_j / 3.6e6
-    
-    # Efficiency
-    total_energy_kwh = battery_energy_kwh + (total_fuel_used * GASOLINE_ENERGY_KWH_PER_GALLON)
-    kwh_per_mile = total_energy_kwh / total_distance_miles if total_distance_miles > 0 else 0
-    mpge = total_distance_miles / (total_energy_kwh / 33.7) if total_energy_kwh > 0 else 0
-    
-    return {
-        'range_miles': total_distance_miles,
-        'range_km': total_distance_miles * 1.60934,
-        'ev_only_miles': ev_only_miles,
-        'generator_miles': generator_miles,
-        'initial_ev_range_miles': initial_ev_range_miles,
-        'battery_energy_kwh': battery_energy_kwh,
-        'fuel_used_gallons': total_fuel_used,
-        'final_soc': current_soc,
-        'cycles_completed': cycles_completed,
-        'mpge': mpge,
-        'kwh_per_mile': kwh_per_mile,
-        'soc_trace': np.array(soc_trace),
-        'generator_output_kw': np.array(generator_output_trace),
-        'generator_on_flags': np.array(generator_on_trace),
-        'fuel_remaining_gal': np.array(fuel_remaining_trace),
-        'distance_miles_trace': np.array(distance_miles_trace),
-        'time_trace': np.array(time_trace)
-    }
+    result = _estimate_erev_range(
+        vehicle, [('cycle', load_drive_cycle(cycle_filepath))], starting_soc
+    )
+    del result['cycle_breakdown']  # Only meaningful for the multi-cycle test
+    return result
 
 
 def estimate_erev_range_multi_cycle(
@@ -2969,299 +2892,12 @@ def estimate_erev_range_multi_cycle(
         starting_soc: Initial state of charge (%)
         
     Returns:
-        Dictionary with range estimation results (same format as estimate_erev_range)
+        Same as estimate_erev_range, plus 'cycle_breakdown'. 'cycles_completed'
+        counts full sequences.
     """
-    # Define the multi-cycle sequence
-    cycle_sequence = [
-        ('UDDS', 4),           # 4 city cycles
-        ('HWFET', 2),          # 2 highway cycles
-        ('constant_70mph', 2)  # 2 constant speed cycles
-    ]
-    
-    # Load all cycle files (all in m/s format)
-    cycles_data = {}
-    for cycle_name, _ in cycle_sequence:
-        filepath = os.path.join('drive_cycles', f'{cycle_name}.csv')
-        cycles_data[cycle_name] = load_drive_cycle(filepath)
-    
-    # Battery parameters
-    usable_capacity_kwh = vehicle.battery_capacity * (vehicle.usable_battery_pct / 100.0)
-    usable_capacity_j = usable_capacity_kwh * 3.6e6
-    starting_soc = min(max(starting_soc, 0.0), 100.0)
-    min_soc_limit = max(0.0, 100.0 - vehicle.usable_battery_pct)
-    min_soc = min(starting_soc, min_soc_limit)
-    
-    # Generator/fuel parameters
-    generator_power_w = vehicle.generator_power_kw * 1000.0
-    gasoline_density_g_per_gallon = 2834.0
-    bsfc_g_per_j = vehicle.bsfc_g_kwh / 3.6e6
-    fuel_consumption_gal_per_j = bsfc_g_per_j / gasoline_density_g_per_gallon
-    
-    # Initialize state
-    current_soc = starting_soc
-    fuel_remaining_gallons = vehicle.fuel_tank_gallons
-
-    # Convert customer-visible SOC thresholds to absolute SOC
-    sustain_on_pct = min_soc_limit + (vehicle.usable_battery_pct * vehicle.soc_sustain_pct / 100.0)
-    sustain_off_pct = min(100.0, sustain_on_pct + 2.0)
-    blended_threshold_absolute = min_soc_limit + (vehicle.usable_battery_pct * vehicle.soc_blended_threshold_pct / 100.0)
-    generator_on = False
-    
-    # Tracking
-    total_distance_m = 0.0
-    ev_distance_m = 0.0
-    generator_distance_m = 0.0
-    total_fuel_used = 0.0
-    total_battery_energy_j = 0.0
-    total_multi_cycles = 0
-    cycle_breakdown = {name: {'count': 0, 'distance_mi': 0, 'energy_kwh': 0} 
-                      for name, _ in cycle_sequence}
-    
-    soc_trace = []
-    generator_output_trace = []
-    generator_on_trace = []
-    fuel_remaining_trace = []
-    distance_miles_trace = []
-    time_trace = []
-    cumulative_distance_m = 0.0
-    cumulative_time = 0.0
-    
-    # Track initial EV range
-    initial_ev_range_m = 0.0
-    generator_has_started = False
-    
-    # Run multi-cycle sequences until both battery and fuel are depleted
-    max_sequences = 100  # Safety limit
-    sequence_count = 0
-    
-    while sequence_count < max_sequences:
-        # Check if we can continue
-        if current_soc <= min_soc and fuel_remaining_gallons <= 0:
-            break
-        
-        sequence_complete = True
-        
-        # Run through the entire sequence
-        for cycle_name, count in cycle_sequence:
-            cycle = cycles_data[cycle_name]
-            
-            for cycle_iteration in range(count):
-                # Check if we can continue
-                if current_soc <= min_soc and fuel_remaining_gallons <= 0:
-                    sequence_complete = False
-                    break
-                
-                # Run one cycle
-                results = calculate_road_load(vehicle, cycle)
-                time = results.time
-                power_demand_w = results.power
-                speed = results.speed
-                dt = np.diff(time, prepend=0)
-                
-                cycle_complete = True
-                cycle_distance_m = 0.0
-                cycle_ev_distance_m = 0.0
-                cycle_gen_distance_m = 0.0
-                cycle_battery_energy_j = 0.0
-                cycle_fuel_used = 0.0
-                
-                for i in range(len(time)):
-                    demand_w = power_demand_w[i]
-                    step_dt = dt[i]
-                    distance_this_step = speed[i] * step_dt
-                    
-                    # Determine generator activity
-                    generator_active = False
-                    generator_output_w = 0.0
-                    
-                    if vehicle.erev_mode == 'charge_depleting':
-                        # Once battery is depleted, generator stays on until fuel runs out
-                        if current_soc <= min_soc:
-                            if fuel_remaining_gallons > 0:
-                                generator_on = True
-                        else:
-                            # Normal charge-sustaining behavior
-                            if generator_on:
-                                if current_soc >= sustain_off_pct or fuel_remaining_gallons <= 0:
-                                    generator_on = False
-                            else:
-                                if current_soc <= sustain_on_pct and fuel_remaining_gallons > 0:
-                                    generator_on = True
-
-                        if generator_on:
-                            generator_active = True
-                            generator_output_w = generator_power_w
-                    elif vehicle.erev_mode == 'blended':
-                        if fuel_remaining_gallons > 0 and current_soc <= blended_threshold_absolute:
-                            generator_active = True
-                            generator_output_w = generator_power_w
-                    elif vehicle.erev_mode == 'hold':
-                        # In hold mode, generator runs at full power whenever there's demand
-                        # Excess power charges the battery (or goes to battery if demand exceeds generator)
-                        if demand_w > 0 and fuel_remaining_gallons > 0:
-                            generator_active = True
-                            generator_output_w = generator_power_w  # Always run at full power for efficiency
-                    
-                    # Capture initial EV range
-                    if generator_active and not generator_has_started:
-                        generator_has_started = True
-                        initial_ev_range_m = total_distance_m
-                    
-                    if demand_w > 0:  # Traction
-                        power_from_generator = generator_output_w if generator_active else 0.0
-                        power_from_battery = max(0, demand_w - power_from_generator)
-                        
-                        # Calculate excess generator power for charging (hold mode)
-                        excess_generator_power = 0.0
-                        if generator_active and power_from_generator > demand_w:
-                            excess_generator_power = power_from_generator - demand_w
-                            power_from_generator = demand_w  # Generator only provides what's needed for propulsion
-                        
-                        # Check if we can continue
-                        if current_soc <= min_soc and fuel_remaining_gallons <= 0:
-                            # Both battery and fuel depleted - vehicle stops
-                            cycle_complete = False
-                            break
-                        elif current_soc <= min_soc and power_from_battery > 0:
-                            # Battery depleted but generator has fuel
-                            # Vehicle can only use generator power (reduced performance mode)
-                            if generator_active and fuel_remaining_gallons > 0:
-                                # Continue with generator power only
-                                power_from_battery = 0
-                                # If demand exceeds generator capacity, vehicle operates at reduced power
-                            else:
-                                # No generator available, can't continue
-                                cycle_complete = False
-                                break
-                        
-                        # Determine which power source is primary for distance tracking
-                        # If generator is providing ANY power, count as generator miles
-                        using_generator = generator_active and (power_from_generator > 0 or excess_generator_power > 0)
-                        
-                        # Update battery - discharge for propulsion (account for drivetrain efficiency)
-                        if power_from_battery > 0 and current_soc > min_soc:
-                            battery_energy_j = (power_from_battery / vehicle.drivetrain_efficiency) * step_dt
-                            soc_change = (battery_energy_j / usable_capacity_j) * 100.0
-                            current_soc -= soc_change
-                            current_soc = max(current_soc, min_soc)
-                            total_battery_energy_j += battery_energy_j
-                            cycle_battery_energy_j += battery_energy_j
-                        
-                        # Update battery - charge from excess generator power
-                        if excess_generator_power > 0 and current_soc < 100.0:
-                            charge_energy_j = excess_generator_power * step_dt * vehicle.regen_efficiency
-                            soc_change = (charge_energy_j / usable_capacity_j) * 100.0
-                            current_soc += soc_change
-                            current_soc = min(current_soc, 100.0)
-                        
-                        # Update fuel - generator consumes fuel for all its output (propulsion + charging)
-                        if using_generator:
-                            generator_energy_j = generator_output_w * step_dt  # Total generator output
-                            fuel_used = generator_energy_j * fuel_consumption_gal_per_j
-                            fuel_remaining_gallons -= fuel_used
-                            fuel_remaining_gallons = max(fuel_remaining_gallons, 0)
-                            total_fuel_used += fuel_used
-                            cycle_fuel_used += fuel_used
-                            generator_distance_m += distance_this_step
-                            cycle_gen_distance_m += distance_this_step
-                            generator_output_trace.append(generator_output_w / 1000.0)
-                            generator_on_trace.append(1)
-                        else:
-                            ev_distance_m += distance_this_step
-                            cycle_ev_distance_m += distance_this_step
-                            generator_output_trace.append(0.0)
-                            generator_on_trace.append(0)
-                            
-                        total_distance_m += distance_this_step
-                        cycle_distance_m += distance_this_step
-                        
-                    else:  # Regen
-                        regen_energy_j = abs(demand_w) * step_dt
-                        soc_change = (regen_energy_j / usable_capacity_j) * 100.0
-                        current_soc += soc_change
-                        current_soc = min(current_soc, 100.0)
-                        ev_distance_m += distance_this_step
-                        cycle_ev_distance_m += distance_this_step
-                        total_distance_m += distance_this_step
-                        cycle_distance_m += distance_this_step
-                        generator_output_trace.append(0.0)
-                        generator_on_trace.append(0)
-
-                    cumulative_distance_m += distance_this_step
-                    cumulative_time += step_dt
-                    soc_trace.append(current_soc)
-                    fuel_remaining_trace.append(fuel_remaining_gallons)
-                    distance_miles_trace.append(cumulative_distance_m / 1609.34)
-                    time_trace.append(cumulative_time)
-                
-                if cycle_complete:
-                    # Update breakdown for completed cycle
-                    cycle_breakdown[cycle_name]['count'] += 1
-                    cycle_breakdown[cycle_name]['distance_mi'] += cycle_distance_m / 1609.34
-                    cycle_breakdown[cycle_name]['energy_kwh'] += (cycle_battery_energy_j / 3.6e6) + (cycle_fuel_used * GASOLINE_ENERGY_KWH_PER_GALLON)
-                else:
-                    # Partial cycle
-                    if cycle_distance_m > 0:
-                        cycle_breakdown[cycle_name]['distance_mi'] += cycle_distance_m / 1609.34
-                        cycle_breakdown[cycle_name]['energy_kwh'] += (cycle_battery_energy_j / 3.6e6) + (cycle_fuel_used * GASOLINE_ENERGY_KWH_PER_GALLON)
-                    sequence_complete = False
-                    break
-            
-            if not sequence_complete:
-                break
-        
-        if sequence_complete:
-            total_multi_cycles += 1
-            sequence_count += 1
-        else:
-            break
-    
-    # Calculate results
-    total_distance_miles = total_distance_m / 1609.34
-    
-    # Determine EV vs Generator miles based on mode
-    # EV Range = miles traveled on battery alone (before generator starts)
-    # Generator Range = all miles after generator starts (supplemental range from fuel)
-    if generator_has_started:
-        if vehicle.erev_mode == 'charge_depleting':
-            ev_only_miles = initial_ev_range_m / 1609.34
-            generator_miles = total_distance_miles - ev_only_miles
-        elif vehicle.erev_mode == 'hold':
-            ev_only_miles = 0.0
-            generator_miles = total_distance_miles
-        else:
-            # Blended mode - same logic: EV miles before generator, generator miles after
-            ev_only_miles = initial_ev_range_m / 1609.34
-            generator_miles = total_distance_miles - ev_only_miles
-    else:
-        ev_only_miles = total_distance_miles
-        generator_miles = 0.0
-
-    initial_ev_range_miles = initial_ev_range_m / 1609.34
-    battery_energy_kwh = total_battery_energy_j / 3.6e6
-    
-    # Efficiency
-    total_energy_kwh = battery_energy_kwh + (total_fuel_used * GASOLINE_ENERGY_KWH_PER_GALLON)
-    kwh_per_mile = total_energy_kwh / total_distance_miles if total_distance_miles > 0 else 0
-    mpge = total_distance_miles / (total_energy_kwh / 33.7) if total_energy_kwh > 0 else 0
-    
-    return {
-        'range_miles': total_distance_miles,
-        'range_km': total_distance_miles * 1.60934,
-        'ev_only_miles': ev_only_miles,
-        'generator_miles': generator_miles,
-        'initial_ev_range_miles': initial_ev_range_m / 1609.34,
-        'battery_energy_kwh': battery_energy_kwh,
-        'fuel_used_gallons': total_fuel_used,
-        'final_soc': current_soc,
-        'cycles_completed': total_multi_cycles,  # Number of complete multi-cycle sequences
-        'mpge': mpge,
-        'kwh_per_mile': kwh_per_mile,
-        'cycle_breakdown': cycle_breakdown,
-        'soc_trace': np.array(soc_trace),
-        'generator_output_kw': np.array(generator_output_trace),
-        'generator_on_flags': np.array(generator_on_trace),
-        'fuel_remaining_gal': np.array(fuel_remaining_trace),
-        'distance_miles_trace': np.array(distance_miles_trace),
-        'time_trace': np.array(time_trace)
+    cycles = {
+        name: load_drive_cycle(os.path.join('drive_cycles', f'{name}.csv'))
+        for name, _ in MULTI_CYCLE_SEQUENCE
     }
+    sequence = [(name, cycles[name]) for name, count in MULTI_CYCLE_SEQUENCE for _ in range(count)]
+    return _estimate_erev_range(vehicle, sequence, starting_soc)
