@@ -57,7 +57,7 @@ $$F_{aero} = \frac{1}{2} \rho \cdot C_d \cdot A \cdot v^2$$
 
 Where:
 - $F_{aero}$ = Aerodynamic drag force (N)
-- $\rho$ = Air density (1.225 kg/m³ at sea level, 15°C)
+- $\rho$ = Air density (default 1.225 kg/m³, sea level at 15°C; see [Air Density](#air-density))
 - $C_d$ = Coefficient of drag (dimensionless)
 - $A$ = Frontal area (m²)
 - $v$ = Vehicle velocity (m/s)
@@ -169,6 +169,22 @@ $$P_{applied}(t) = P(t) \times \eta_{regen} \quad \text{when } P(t) < 0$$
 
 ---
 
+### Battery and Generator Power
+
+$P_{applied}$ is measured at the wheels. The battery and the generator both feed the motor, so both supply the drivetrain losses:
+
+$$P_{electrical} = \frac{P_{applied}}{\eta_{drivetrain}} \quad \text{when } P_{applied} > 0$$
+
+Regen already has $\eta_{regen}$ applied and goes to the battery as is. Range estimates, SOC, fuel use and the generator studies all use $P_{electrical}$.
+
+**EREV energy balance**:
+- SOC is a percentage of total battery capacity, and the bottom (100 - usable)% is reserved.
+- Generator power beyond the demand charges the battery at $\eta_{regen}$.
+- When the battery is empty and demand exceeds the generator, the vehicle slows down until the generator can supply the energy. Those miles are reported as "miles below cycle speed". The energy per mile is not reduced for the lower speed, so this range is conservative.
+- MPGe uses fuel energy plus the net energy taken from the battery.
+
+---
+
 ### Energy Calculation
 
 Total energy consumption over a drive cycle:
@@ -230,6 +246,21 @@ $$\text{Recovery\%} = \frac{E_{regen}}{E_{traction}} \times 100\%$$
 | Battery Capacity | - | kWh | 50 - 200 |
 | Usable Battery | - | % | 85 - 95 |
 | Auxiliary Power | - | W | 0 - 2000 |
+
+### Air Density
+Drag scales directly with air density, so thinner air at altitude means less drag. The default is sea level.
+
+| Altitude | Air density (kg/m³) |
+|----------|---------------------|
+| Sea level | 1.225 |
+| 5,280 ft (Denver) | 1.047 |
+| 9,200 ft (typical of the I-70 cycle) | 0.928 |
+
+- **GUI**: edit "Air Density", or click "From altitude..." to fill it in.
+- **Python**: `VehicleParams(..., air_density=0.928)`, or `air_density=air_density_at_altitude(2800)` with the altitude in meters. An optional second argument sets the temperature in °C.
+- **Studies**: add `--altitude-ft 9200` or `--air-density 0.928`.
+
+One density applies to the whole cycle. The gasoline model uses a fixed MPG, so it ignores air density.
 
 ### Additional EREV Parameters
 | Parameter | Units | Typical Range | Description |
@@ -366,7 +397,12 @@ A batch simulation script for analyzing EREV generator capacity across multiple 
 
 ### Usage
 ```bash
-python generator_study.py
+python unified_erev_comparison.py       # both trucks
+python ramcharger_generator_study.py    # Ram 1500 REV only
+python scout_generator_study.py         # Scout Terra only
+
+# At altitude
+python unified_erev_comparison.py --altitude-ft 9200
 ```
 
 ### Features
@@ -488,6 +524,17 @@ pip install scipy
 ```bash
 pip install gpxpy
 ```
+
+---
+
+## Tests
+
+```bash
+pip install pytest
+python -m pytest
+```
+
+The tests check that every simulation conserves energy.
 
 ---
 

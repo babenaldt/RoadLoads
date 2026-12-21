@@ -12,6 +12,7 @@ Date: December 2024
 import os
 import json
 import numpy as np
+import argparse
 import matplotlib
 matplotlib.use('Agg')  # Use non-interactive backend
 import matplotlib.pyplot as plt
@@ -29,7 +30,10 @@ from road_load_simulator import (
     GASOLINE_ENERGY_KWH_PER_GALLON,
     MPS_TO_MPH,
     AIR_DENSITY,
-    GRAVITY
+    electrical_power,
+    steady_state_power,
+    add_air_density_arguments,
+    air_density_from_arguments
 )
 from scipy.optimize import brentq
 
@@ -92,6 +96,7 @@ def preset_to_vehicle_params(preset: Dict[str, Any]) -> VehicleParams:
         frontal_area=preset['frontal_area'],
         drag_coefficient=preset['cd'],
         rolling_resistance=preset['crr'],
+        air_density=preset.get('air_density', AIR_DENSITY),
         vehicle_class=preset['vehicle_class'],
         drivetrain_efficiency=preset.get('drivetrain_efficiency', 0.9),
         regen_efficiency=preset['regen'],
@@ -213,8 +218,8 @@ def run_single_cycle_simulation(
     cycle = load_drive_cycle(cycle_file)
     road_load = calculate_road_load(vehicle, cycle)
     
-    # Peak and average power (at wheel, positive only for traction)
-    power_kw = road_load.power / 1000.0
+    # Peak and average electrical power (average over traction only)
+    power_kw = electrical_power(vehicle, road_load.power) / 1000.0
     peak_power_kw = float(np.max(power_kw))
     avg_power_kw = float(np.mean(power_kw[power_kw > 0])) if np.any(power_kw > 0) else 0.0
     
@@ -299,7 +304,7 @@ def run_highway_75mph_range_test(
     # Calculate road load to get peak power
     cycle = load_drive_cycle(cycle_file)
     road_load = calculate_road_load(vehicle, cycle)
-    power_kw = road_load.power / 1000.0
+    power_kw = electrical_power(vehicle, road_load.power) / 1000.0
     peak_power_kw = float(np.max(power_kw))
     
     # Run range estimation
@@ -335,26 +340,16 @@ def calculate_max_generator_speed(
     """
     Calculate maximum steady-state speed achievable on generator power alone.
     
-    Solves for speed where: P_generator = P_aero + P_rolling
+    Solves for speed where: P_generator = (P_aero + P_rolling + P_aux) / drivetrain_efficiency
     Where:
         P_aero = 0.5 * rho * Cd * A * v^3
         P_rolling = Crr * m * g * v
     """
     generator_power_w = generator_power_kw * 1000.0
     
-    def road_load_power(v_mps):
-        """Calculate power required at given speed (flat road, no acceleration)."""
-        # Aerodynamic power: P = 0.5 * rho * Cd * A * v^3
-        p_aero = 0.5 * AIR_DENSITY * vehicle.drag_coefficient * vehicle.frontal_area * (v_mps ** 3)
-        # Rolling resistance power: P = Crr * m * g * v
-        p_rolling = vehicle.rolling_resistance * vehicle.mass * GRAVITY * v_mps
-        # Auxiliary power
-        p_aux = vehicle.auxiliary_power
-        return p_aero + p_rolling + p_aux
-    
     def power_balance(v_mps):
         """Return difference between generator power and required power."""
-        return generator_power_w - road_load_power(v_mps)
+        return generator_power_w - steady_state_power(vehicle, v_mps)
     
     # Find max speed where generator can sustain (search from 1 m/s to 60 m/s = 134 mph)
     try:
@@ -369,11 +364,11 @@ def calculate_max_generator_speed(
         max_speed_mps = 60.0 if power_balance(60.0) > 0 else 0.0
     
     max_speed_mph = max_speed_mps * MPS_TO_MPH
-    power_at_max = road_load_power(max_speed_mps) / 1000.0
+    power_at_max = steady_state_power(vehicle, max_speed_mps) / 1000.0
     
     # Calculate power at 75 mph
     speed_75mph_mps = 75.0 / MPS_TO_MPH
-    power_at_75mph = road_load_power(speed_75mph_mps) / 1000.0
+    power_at_75mph = steady_state_power(vehicle, speed_75mph_mps) / 1000.0
     
     return GeneratorSpeedResult(
         vehicle_name=vehicle_name,
@@ -830,7 +825,7 @@ def generate_html_report(
         <ul>
             <li><strong>Vehicles Tested:</strong> {len(vehicles)} configurations (base + 6 trailer combinations)</li>
             <li><strong>Drive Cycles:</strong> {len(cycles)} cycles (Davis Dam, I-70 Climb, Highway 75 MPH, US06)</li>
-            <li><strong>Starting SOC:</strong> {STARTING_SOC}%</li>
+            <li><strong>Starting SOC:</strong> {STARTING_SOC_100}%</li>
             <li><strong>EREV Mode:</strong> Blended (generator assists at high power demand)</li>
         </ul>
     </div>
@@ -873,7 +868,7 @@ def generate_html_report(
     
     <h2>⚡ Table 2: Power Demand Summary</h2>
     <div class="section">
-        <p>Peak and average power demand at the wheels for each vehicle/cycle combination. Values exceeding the 100 kW generator capacity are highlighted.</p>
+        <p>Peak and average electrical power demand (wheel power plus drivetrain losses) for each vehicle/cycle combination. Values exceeding the 100 kW generator capacity are highlighted.</p>
         <table>
             <tr>
                 <th rowspan="2">Configuration</th>
@@ -1163,18 +1158,30 @@ def generate_html_report(
 # =============================================================================
 def main():
     """Run the complete generator sizing study."""
+    parser = argparse.ArgumentParser(description='Scout Terra EREV generator sizing study')
+    add_air_density_arguments(parser)
+    air_density = air_density_from_arguments(parser.parse_args())
+    
     print("=" * 60)
     print("Scout Terra EREV Generator Sizing Study")
     print("=" * 60)
     
     # Create output directory
-    output_dir = os.path.join(OUTPUT_BASE, STUDY_NAME)
+    study_name = STUDY_NAME
+    if air_density != AIR_DENSITY:
+        study_name += f"_air{air_density:.3f}"
+    output_dir = os.path.join(OUTPUT_BASE, study_name)
     os.makedirs(output_dir, exist_ok=True)
     print(f"\nOutput directory: {output_dir}")
+    print(f"Air density: {air_density:.3f} kg/m³")
     
     # Load vehicle presets
     print("\nLoading Scout Terra EREV presets...")
     presets = load_scout_terra_presets()
+    if not presets:
+        raise SystemExit("No matching presets found in vehicle_presets.json")
+    for preset in presets:
+        preset['air_density'] = air_density
     print(f"Found {len(presets)} configurations:")
     for p in presets:
         print(f"  - {p['name']}")
@@ -1619,7 +1626,7 @@ def generate_html_report_extended(
     html += """
     <h2>⚡ Table 3: Power Demand Summary</h2>
     <div class="section">
-        <p>Peak and average power demand at the wheels. Values exceeding 100 kW are highlighted.</p>
+        <p>Peak and average electrical power demand (wheel power plus drivetrain losses). Values exceeding 100 kW are highlighted.</p>
         <table>
             <tr>
                 <th rowspan="2">Configuration</th>
@@ -1868,7 +1875,7 @@ def generate_html_report_extended(
     </div>
     
     <footer style="margin-top: 40px; padding-top: 20px; border-top: 1px solid #ddd; color: #95a5a6; text-align: center;">
-        <p>Scout Terra Generator Sizing Study • Road Load Simulator</p>
+        <p>Scout Terra Generator Sizing Study • Air density {presets[0].get('air_density', AIR_DENSITY):.3f} kg/m³ • Road Load Simulator</p>
     </footer>
 </body>
 </html>

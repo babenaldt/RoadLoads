@@ -21,6 +21,7 @@ python gui.py
 - Frontal Area (m²)
 - Drag Coefficient (Cd)
 - Rolling Resistance Coefficient (Crr)
+- Air Density (kg/m³) - default is sea level; click "From altitude..." to fill it in for a higher route
 
 **Battery EV Parameters:**
 - Regen Efficiency (0.0 - 1.0)
@@ -78,7 +79,7 @@ Shows current vehicle parameters for reference
 - EPA Highway (HWFET)
 - EPA Combined (US06)
 - Davis Dam Climb (sustained grade)
-- I-70 Colorado Climb (7% grade)
+- I-70 Colorado Climb (El Rancho to Frisco)
 
 **Results Display:**
 - **BEV**: Total range, energy efficiency (kWh/mi), mi/kWh, cycles completed, final SOC
@@ -211,12 +212,12 @@ if results.power_deficit_count > 0:
 from road_load_simulator import estimate_range, estimate_erev_range
 
 # BEV range
-range_results = estimate_range(vehicle, 'drive_cycles/constant_70mph.csv', 'mps')
+range_results = estimate_range(vehicle, 'drive_cycles/constant_70mph.csv')
 print(f"BEV Range: {range_results['range_miles']:.1f} miles")
 print(f"Efficiency: {range_results['energy_per_mile']:.3f} kWh/mi")
 
 # EREV range
-erev_range = estimate_erev_range(erev_vehicle, 'drive_cycles/constant_70mph.csv', 'mps')
+erev_range = estimate_erev_range(erev_vehicle, 'drive_cycles/constant_70mph.csv')
 print(f"EREV Total Range: {erev_range['range_miles']:.1f} miles")
 print(f"  EV portion: {erev_range['ev_only_miles']:.1f} miles")
 print(f"  Generator portion: {erev_range['generator_miles']:.1f} miles")

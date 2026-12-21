@@ -16,7 +16,7 @@ Look, I love electric trucks. The instant torque, the smooth power delivery, the
 
 **You want to tow a 6,000 lb RV up I-70 to Frisco, Colorado?** Good luck. A pure BEV is going to need multiple charging stops, and each one will take 30-45 minutes minimum. And good luck finding a Supercharger that can accommodate your 35-foot travel trailer.
 
-**You need to climb Davis Dam in Arizona with a livestock trailer?** The power demands exceed 280 kW sustained. That's going to drain your battery faster than my bank account at a Cars & Coffee.
+**You need to climb Davis Dam in Arizona with a livestock trailer?** Power demand peaks above 300 kW. That's going to drain your battery faster than my bank account at a Cars & Coffee.
 
 This is where EREVs shine.
 
@@ -30,18 +30,18 @@ We ran extensive simulations comparing the Ram 1500 REV (130 kW generator) and S
 
 ![Cross-Vehicle Range Comparison](../outputs/unified_erev_comparison_2026-01-03/cross_vehicle_range.png)
 
-**Ram 1500 REV Total Range: 697 miles** (84 miles EV + 613 miles on generator)
-**Scout Terra EREV Total Range: 563 miles** (117 miles EV + 446 miles on generator)
+**Ram 1500 REV Total Range: 718 miles** (111 miles EV + 606 miles on generator)
+**Scout Terra EREV Total Range: 554 miles** (117 miles EV + 437 miles on generator)
 
 For comparison, a Rivian R1T with a 135 kWh pack gets about 300 miles of highway range... without towing. Once you hook up that boat, you're looking at maybe 150-180 miles between charging stops.
 
-The EREV gives you nearly **700 miles of range** with a full battery and tank. And refueling? 5 minutes at any gas station.
+The EREV gives you more than **700 miles of range** with a full battery and tank. And refueling? 5 minutes at any gas station.
 
 ### Generator Sizing: Bigger Is Better (To A Point)
 
 ![Generator Sizing Analysis](../outputs/unified_erev_comparison_2026-01-03/generator_sizing_analysis.png)
 
-Our power demand analysis shows something interesting: for most drive cycles, even demanding mountain climbs, average power demand stays under 100 kW. It's the **peaks** that cause problems.
+Our power demand analysis shows something interesting: for most lighter configurations, even on demanding mountain climbs, average power demand stays near or under 100 kW. It's the **peaks** that cause problems.
 
 The Ram's 130 kW generator handles these peaks with room to spare on most configurations. The Scout's 100 kW generator struggles more with heavy trailers, but handles reasonable loads admirably.
 
@@ -78,14 +78,14 @@ A BEV? You're stopping in Grand Junction for 45 minutes. And hoping there's a ch
 *You run a landscaping business. Daily driving is 50-80 miles around the suburbs with a flatbed trailer.*
 
 - **Daily driving:** Well within EV range
-- **Power demand:** Under 60 kW average
+- **Power demand:** About 60-70 kW average
 - **Fuel used:** Nearly zero on most days
 
 Check the efficiency data:
 
 ![Efficiency Comparison](../outputs/unified_erev_comparison_2026-01-03/complete_results_efficiency.png)
 
-The flatbed utility configuration shows 0.78 mi/kWh efficiency on the US06 cycle. That's respectable! And on days when you need to haul equipment across the state? The generator's got you covered.
+The flatbed utility configuration shows 0.76-0.83 mi/kWh efficiency on the US06 cycle. That's respectable! And on days when you need to haul equipment across the state? The generator's got you covered.
 
 ### Scenario 3: The Rancher
 
@@ -95,12 +95,12 @@ This is a demanding use case. Our simulation shows the livestock trailer configu
 
 | Drive Cycle | Min SOC Required (Ram) | Min SOC Required (Scout) |
 |-------------|------------------------|-------------------------|
-| Davis Dam | 23% | 34% |
-| I-70 Climb | 32% | 51% |
-| Highway 75 MPH | 0% | 0% |
-| US06 | 6% | 10% |
+| Davis Dam | 18% | 44% |
+| I-70 Climb | 50% | 65% |
+| Highway 75 MPH | Cannot complete | Cannot complete |
+| US06 | 5% | 8% |
 
-Even with a heavy livestock trailer, the Ram can complete the Highway 75 MPH cycle on generator alone. The Scout needs minimal battery assist. This is **real towing capability** without range anxiety.
+Neither truck can hold 75 MPH for the full 100-mile highway cycle with this trailer. On generator power alone the Ram holds 61 mph and the Scout 56 mph. For a 50-mile round trip at ranch-road speeds, that is still **real towing capability**.
 
 ---
 
@@ -108,9 +108,9 @@ Even with a heavy livestock trailer, the Ram can complete the Highway 75 MPH cyc
 
 Yes, EREVs are less efficient than pure BEVs when running on the generator. But here's the thing: **efficiency only matters when it's a constraint**.
 
-For daily driving within EV range, you're getting BEV efficiency. Our data shows the base Ram 1500 REV achieves 1.37 mi/kWh on Davis Dam in pure EV mode, and 1.79 mi/kWh on Highway 75 MPH without the generator running.
+For daily driving within EV range, you're getting BEV efficiency. Our data shows the base Ram 1500 REV achieves 1.79 mi/kWh on Highway 75 MPH without the generator running.
 
-When you do need the generator, you're getting the equivalent of 44-46 MPGe. That's not great compared to a Prius, but for a full-size pickup truck? It's phenomenal. The average F-150 gets 20 MPG combined.
+Start with a full battery and the base Ram gets about 46 MPGe over 100 miles at 75 MPH. Run the battery and the tank all the way down and it averages about 20 MPGe at 75 MPH, or 25 MPGe on the mixed multi-cycle test. The average F-150 gets 20 MPG combined.
 
 ---
 
@@ -141,7 +141,7 @@ But for the millions of truck owners who need to:
 
 **EREV technology is the bridge that makes sense today.** Not in 10 years when charging infrastructure catches up. Not when solid-state batteries arrive. Today.
 
-The data proves it. A Ram 1500 REV can climb Davis Dam with a boxy RV, sustain 75 MPH on the highway with heavy trailers, and deliver 697 miles of total range. Show me a BEV that can do that.
+The data proves it. A Ram 1500 REV can climb Davis Dam with a boxy RV, sustain 75 MPH on the highway with a streamlined RV or a loaded car hauler, and deliver 718 miles of total range. Show me a BEV that can do that.
 
 *You can't, because it doesn't exist.*
 
@@ -157,18 +157,18 @@ The data proves it. A Ram 1500 REV can climb Davis Dam with a boxy RV, sustain 7
 | Battery Capacity | 92 kWh | 70 kWh |
 | Usable Battery | 76% | 100% |
 | Fuel Tank | 27 gallons | 15 gallons |
-| Total Range | 697 miles | 563 miles |
-| EV Range | 84 miles | 117 miles |
-| Max Gen Speed | 120.3 mph | 105.0 mph |
+| Total Range | 718 miles | 554 miles |
+| EV Range | 111 miles | 117 miles |
+| Max Gen Speed | 119.7 mph | 104.3 mph |
 
 ### Efficiency Across Drive Cycles (Base Vehicle)
 
 | Drive Cycle | Ram mi/kWh | Scout mi/kWh |
 |-------------|-----------|--------------|
-| Davis Dam | 1.37 | 1.34 |
-| I-70 Climb | 1.48 | 1.43 |
-| Highway 75 MPH | 1.12 | 1.40 |
-| US06 | 1.26 | 1.25 |
+| Davis Dam | 1.36 | 1.22 |
+| I-70 Climb | 1.60 | 1.48 |
+| Highway 75 MPH | 1.36 | 1.31 |
+| US06 | 1.38 | 1.35 |
 
 ---
 
